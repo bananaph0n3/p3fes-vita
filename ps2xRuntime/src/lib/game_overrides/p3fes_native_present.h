@@ -132,6 +132,10 @@ void drawWorldLines(std::vector<nr::Vertex> vertices, const nr::Matrix4 &model,
 uint64_t screenDrawMark();
 bool joinScreenHalf(uint64_t mark, const nr::ScreenVertex (&half)[3]);
 // The same with both triangles at hand (six vertices)
+// Draws with the picture that is on the screen while this one is made (RpSkyGetDisplayBufferRaster): what a fight's beginning freezes
+// and moves closer. u and v from 0 to 1 over that picture.
+constexpr const char *kShownPicture = "rt.shown";
+void drawShownPicture(std::vector<nr::ScreenVertex> vertices, float sourceWidth, float sourceHeight, nr::ScreenDrawState state);
 void drawScreenHalves(std::vector<nr::ScreenVertex> vertices, float sourceWidth, float sourceHeight, std::string textureName,
                       const nr::ScreenDrawState &state);
 void drawScreenTriangles(std::vector<nr::ScreenVertex> vertices, float sourceWidth, float sourceHeight,

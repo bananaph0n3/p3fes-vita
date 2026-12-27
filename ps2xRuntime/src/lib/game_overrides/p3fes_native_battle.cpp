@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -466,6 +467,68 @@ void targetHook(uint8_t *ram, R5900Context *ctx, PS2Runtime *rt)
     SET_GPR_U32(ctx,2,graph.last);
     ctx->pc=getRegU32(ctx,31);
 }
+
+// 0x2A46E0 moves the fight's camera, once a frame after 0x286540 has coloured the fighters. Fighters are hidden by flags: 2 while
+// the camera shows someone else alone (0x2A3E80), 1 when they are so near that they would fill the picture (0x2A4330); 4 overrules
+// both. 0x286540 then takes 28 of 255 from their alpha every frame, and gives it back afterwards. So when the camera jumped back
+// from a close-up, the enemy was missing at first and needed nine frames to come back. Now whoever was hidden is there at once
+// after a jump; without a jump he still fades in. P3FES_CLOSE_UNITS=0 leaves it as it was.
+constexpr U moveCamera=0x2a46e0;
+Fn cameraGuest;
+unsigned long long shownAtOnce, cameraJumps;
+void cameraHook(uint8_t *ram, R5900Context *ctx, PS2Runtime *rt)
+{
+    static float before[3];
+    static U hidden[16];
+    const U back=getRegU32(ctx,31), gp=getRegU32(ctx,28);
+    const bool whole=ctx->pc==moveCamera;
+    cameraGuest(ram,ctx,rt);
+    if (!whole) return;
+    for (U steps=0; ctx->pc!=back; ++steps)
+    {
+        if (steps>=20000 || !rt->hasFunction(ctx->pc)) return;
+        rt->lookupFunction(ctx->pc)(ram,ctx,rt);
+    }
+    const auto word=[&](U a) { U v; std::memcpy(&v,ram+a,4); return v; };
+    const auto good=[](U a, U size) { return a>=0x1000 && a%4==0 && a<=PS2_RAM_SIZE-size; };
+    const U fight=word(gp-0x4904);
+    if (!good(fight,0x160)) return;
+    static U lastFight;
+    if (fight!=lastFight) { lastFight=fight; std::memset(hidden,0,sizeof hidden); }
+    float now[3], far=0;
+    std::memcpy(now,ram+fight+0xbc,12);
+    for (int i=0;i<3;++i) { far+=(now[i]-before[i])*(now[i]-before[i]); before[i]=now[i]; }
+    static U sinceJump;
+    if (far>100.0f*100.0f) { sinceJump=0; ++cameraJumps; }
+    else ++sinceJump;
+    const bool jumped=sinceJump<=2;
+    for (U side=0;side<2;++side)
+        for (U unit=word(fight+0x150+8*side), n=0; good(unit,0xa38) && n<16; unit=word(unit+0xa34), ++n)
+        {
+            U *slot=nullptr, *free=nullptr;
+            for (U &h : hidden)
+                if (h==unit) slot=&h;
+                else if (!h) free=&h;
+            const U flags=ram[unit];
+            if ((flags&3) && !(flags&4))
+            {
+                if (!slot && free) *free=unit;
+                continue;
+            }
+            if (!slot) continue;
+            uint8_t &alpha=ram[unit+0x37];
+            if (jumped && alpha<255)
+            {
+                alpha=255;
+                ram[unit+0x98]|=4;
+                // The model has got its colour for this frame already.
+                const uint8_t whole=uint8_t(255.0f*(ram[unit+0x33]/255.0f)*(ram[unit+0x3f]/255.0f)*(ram[unit+0x43]/255.0f)+0.5f);
+                if (const U model=word(unit+0x9f4); good(model,0xd4)) ram[unit+0x51]=ram[model+0xd3]=whole;
+                ++shownAtOnce;
+            }
+            if (alpha==255) *slot=0;
+        }
+}
 }
 
 bool install(PS2Runtime &runtime)
@@ -480,6 +543,8 @@ bool install(PS2Runtime &runtime)
         return runtime.replaceFunction(addr,hook);
     };
     tailGuest=runtime.lookupFunction(0x1028c0);
+    if (const char *option=std::getenv("P3FES_CLOSE_UNITS"); !option || *option!='0')
+        bind(moveCamera,cameraHook,cameraGuest);
     return tailGuest && bind(cache,removeHook,removeGuest) && bind(target,targetHook,targetGuest) &&
            bind(sortPc,sortHook,sortGuest);
 }
@@ -493,6 +558,7 @@ void logCounters()
     log("remove",removes);
     log("graph",graphs);
     log("sort",sorts);
+    std::fprintf(stderr,"[p3fes-battle] camera jumps=%llu hidden fighters there at once=%llu\n",cameraJumps,shownAtOnce);
     if (verify && resumes) std::fprintf(stderr,"[p3fes-battle] resumed=%llu\n",resumes);
 }
 }

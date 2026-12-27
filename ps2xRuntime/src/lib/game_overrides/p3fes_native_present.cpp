@@ -168,6 +168,7 @@ struct Frame
     ClearColor clear{};
     std::vector<Draw> draws;
     bool hasTargets = false;
+    bool wantsShown = false; // samples the picture on the screen (kShownPicture)
     // Definitions this frame references, kept alive until it is consumed. The producer appends each
     // texture at most once per frame (see retainTexture); the host builds a name index when it
     // consumes the frame.
@@ -1932,6 +1933,21 @@ void drawScreenTriangles(std::vector<ScreenVertex> vertices, float sourceWidth, 
     }
 }
 
+void drawShownPicture(std::vector<ScreenVertex> vertices, float sourceWidth, float sourceHeight, ScreenDrawState state)
+{
+    if (!active() || vertices.empty())
+        return;
+    TextureData placeholder;
+    placeholder.name = kShownPicture;
+    placeholder.width = placeholder.height = 1u;
+    placeholder.rgba.assign(4u, 0u);
+    defineTexture(placeholder, 1u);
+    state.clampU = state.clampV = true;
+    drawScreenTriangles(std::move(vertices), sourceWidth, sourceHeight, kShownPicture, state);
+    if (g_buildingOpen)
+        g_building.wantsShown = true;
+}
+
 void drawScreenHalves(std::vector<ScreenVertex> vertices, float sourceWidth, float sourceHeight, std::string textureName,
                       const ScreenDrawState &state)
 {
@@ -2913,6 +2929,11 @@ bool renderHostFrame()
     };
     lap(g_timing.prepass);
     const auto placeScreenDraw = [&](const ScreenDraw &screen, size_t slot) {
+        if (frame.wantsShown && screen.textureName == kShownPicture) // the whole screen, as it was
+        {
+            g_renderer->setScreenPlacement(Renderer::ScreenPlacement::Stretch);
+            return;
+        }
         const ScreenPlace place = choosePlacement(screen, slot);
         if (place.bleedLeft && !screen.lines) drawBleed(screen, true);
         if (place.bleedRight && !screen.lines) drawBleed(screen, false);
@@ -3241,6 +3262,7 @@ bool renderHostFrame()
     };
     timingMark = timing ? nowUs() : 0u;
     if (frame.hasTargets) runDraws(true);
+    if (frame.wantsShown) g_renderer->copyShownPicture(kShownPicture);
     lap(g_timing.targets);
 #if defined(PS2X_P3FES_FRAME_TRACE)
     const uint64_t beginFrameStartNs = traceFrame ? p3fes_frame_trace::nowNs() : 0u;

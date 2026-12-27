@@ -340,6 +340,9 @@ public:
         (void)name; (void)texWidth; (void)texHeight; (void)srcWidth; (void)srcHeight;
         return false;
     }
+    // Before beginFrame: copies the picture that is on the screen now (the last one that ended) into the texture `name`, which is as
+    // large as the screen, opaque, with v = 0 at the top. False when unsupported.
+    virtual bool copyShownPicture(std::string_view name) { (void)name; return false; }
     virtual void clear(ClearColor clear, bool colorBuffer, bool depthBuffer) = 0;
     virtual void drawMesh(MeshId id, const Matrix4 &model, const MeshDrawState &state = {}) = 0;
     void drawMesh(MeshId id) { drawMesh(id, kIdentityMatrix, {}); }

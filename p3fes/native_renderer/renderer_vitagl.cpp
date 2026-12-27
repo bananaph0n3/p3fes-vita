@@ -1637,6 +1637,35 @@ public:
         m_in3D = false;
     }
 
+    bool copyShownPicture(std::string_view name) override
+    {
+        const int width = std::max(GetScreenWidth(), 1), height = std::max(GetScreenHeight(), 1);
+        {
+            std::lock_guard<std::recursive_mutex> lock(ps2xVitaGlMutex());
+            glReadBuffer(GL_FRONT); // the screen's buffers can only be chosen while no other framebuffer is bound
+        }
+        beginTextureTarget(name, width, height);
+        if (!m_target)
+            return false;
+        glBlitNamedFramebuffer(0, m_target->framebuffer, 0, height, width, 0, 0, 0, width, height, GL_COLOR_BUFFER_BIT, GL_NEAREST); // top row first
+        // The screen's own alpha is what the last draws left there. (vitaGL's glClear does not look at the colour mask.)
+        const auto corner = [](float x, float y) {
+            ScreenVertex v{};
+            v.x = x;
+            v.y = y;
+            v.color = {255, 255, 255, 255};
+            return v;
+        };
+        ScreenDrawState opaque;
+        opaque.blend = ScreenBlend::Opaque;
+        opaque.alphaOnlyWrite = true;
+        opaque.depthTest = opaque.depthWrite = false;
+        const float w = static_cast<float>(width), h = static_cast<float>(height);
+        drawScreenPrimitive({corner(0, 0), corner(w, 0), corner(0, h), corner(0, h), corner(w, 0), corner(w, h)}, w, h, {}, opaque, GL_TRIANGLES);
+        endTextureTarget();
+        return true;
+    }
+
     void endTextureTarget() override
     {
         flushScreenBatch();

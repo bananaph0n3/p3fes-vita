@@ -6168,6 +6168,10 @@ namespace
         bool valid = false;
     };
     Im2DRecord *g_im2dCapture = nullptr;
+    // The beginning of a fight (btlFade, 0x2FED10): until the fight is ready the last picture stands still, moves closer and glows, then a
+    // circle opens in it. 0x2FE0B0 draws the picture on the screen over the new one; its only draw returns to 0x2FE718.
+    constexpr uint32_t kFightBeginsDraw = 0x002FE718u;
+    bool g_shownPictureDraw = false;
     inline void submitIm2DTriangles(std::vector<ScreenVertex> &&vertices, std::string &&textureName, const ScreenDrawState &state)
     {
         if (__builtin_expect(g_im2dCapture != nullptr, 0))
@@ -6178,6 +6182,8 @@ namespace
             g_im2dCapture->valid = true;
             return;
         }
+        if (__builtin_expect(g_shownPictureDraw, 0))
+            return p3fes_native_present::drawShownPicture(std::move(vertices), kRwScreenWidth, kRwScreenHeight, state);
         p3fes_native_present::drawScreenTriangles(std::move(vertices), kRwScreenWidth, kRwScreenHeight, std::move(textureName), state);
     }
 
@@ -6356,6 +6362,17 @@ namespace
             for (const ScreenVertex &v : out)
                 std::fprintf(stderr, "[p3fes-shadow]   xy=%.1f,%.1f z=%.4f rgba=%u,%u,%u,%u\n", v.x, v.y, v.z, v.color[0],
                              v.color[1], v.color[2], v.color[3]);
+        if (g_shownPictureDraw)
+        {
+            uint32_t raster = 0u;
+            int32_t width = 0, height = 0;
+            if (readGuest(rdram, kRwCurrentRaster, raster) && readGuest(rdram, raster + 12u, width) && readGuest(rdram, raster + 16u, height))
+                for (ScreenVertex &v : out)
+                {
+                    v.u *= static_cast<float>(width) / kRwScreenWidth;
+                    v.v *= static_cast<float>(height) / kRwScreenHeight;
+                }
+        }
         submitIm2DTriangles(std::move(out), std::move(textureName), drawState);
         if (p3fes_native_ui::g_prof.mode)
             p3fes_native_ui::note(p3fes_native_ui::Im2dSubmit, probeT0);
@@ -7235,6 +7252,14 @@ namespace
             return;
         const uint32_t primitive = reg32(ctx, 4u), verts = reg32(ctx, 5u), count = reg32(ctx, 6u);
         const uint32_t probeBegin = p3fes_native_ui::g_prof.mode ? p3fes_native_ui::stamp() : 0u;
+        if (reg32(ctx, 31u) == kFightBeginsDraw && primitive == 4u && count == 4u)
+        {
+            g_shownPictureDraw = true;
+            drawNativeIm2DTriangles(rdram, verts, count, im2dTriangleList(primitive, count));
+            g_shownPictureDraw = false;
+            nativeIm2DResult(ctx);
+            return;
+        }
         if (primitive == 4u && count == 4u && g_im2dDiagPrinted.load(std::memory_order_relaxed) && im2dQuadFromGuest(rdram, verts))
         {
             if (p3fes_native_ui::g_prof.mode)
