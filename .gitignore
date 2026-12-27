@@ -27,6 +27,7 @@ android/.gradle/
 *.CVM
 *.cvm
 SLUS_*
+p3fes_native_floors_code.inc
 SYSTEM.CNF
 LIB31/
 memcards/

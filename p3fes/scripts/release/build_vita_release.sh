@@ -190,7 +190,7 @@ if [ "$got_sha1" != "$EXPECTED_ELF_SHA1" ]; then
 fi
 log "ELF SHA-1 verified"
 
-for t in cmake ninja unzip; do need_tool "$t"; done
+for t in cmake ninja unzip python3; do need_tool "$t"; done
 [ -f "$root/p3fes/p3fes.toml" ] && [ -f "$root/p3fes/p3fes_map.csv" ] || die "p3fes/p3fes.toml or p3fes_map.csv missing in $root"
 
 [ -x "$vitasdk/bin/arm-vita-eabi-gcc" ] || die "VitaSDK not found at $vitasdk (set VITASDK or --vitasdk)"
@@ -224,6 +224,7 @@ cleanup() {
     if [ "$clean_generated" = 1 ]; then
         log "removing generated sources from the tree"
         find "$root/ps2xRuntime/src/runner" -mindepth 1 -delete 2>/dev/null || true
+        rm -f "$root/ps2xRuntime/src/lib/game_overrides/p3fes_native_floors_code.inc"
         rm -f "$root/ps2xRuntime/include/ps2_recompiled_functions.h" "$root/ps2xRuntime/include/ps2_recompiled_stubs.h"
     fi
 }
@@ -259,6 +260,10 @@ done
 n_cpp=$(find "$gen" -maxdepth 1 -name '*.cpp' | wc -l | tr -d ' ')
 [ "$n_cpp" -gt 10000 ] || die "recompiler produced only $n_cpp .cpp files (expected ~14600)"
 log "recompiler produced $n_cpp .cpp files"
+
+# The plan of a random Tartarus floor as plain C++, from the same executable (gitignored). Without it the port works too, a little slower.
+floor_code=$root/ps2xRuntime/src/lib/game_overrides/p3fes_native_floors_code.inc
+python3 "$root/p3fes/scripts/floor_plan_code.py" "$gen" "$floor_code" || die "p3fes/scripts/floor_plan_code.py failed"
 
 # ---------------------------------------------------------------------------------------------------------------------
 # 3. Install the generated files into this tree (both locations are gitignored)

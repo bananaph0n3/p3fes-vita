@@ -9,7 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 
-// p3fes_native_floors_code.inc holds the six functions as plain C++, made by a script from the game's own code. It is not part of
+// p3fes_native_floors_code.inc holds the six functions as plain C++, made by p3fes/scripts/floor_plan_code.py from the builder's own disc. It is not part of
 // this repository, like everything that comes from the game. Without it the recompiled functions make the plan, a little slower.
 #if __has_include("p3fes_native_floors_code.inc")
 
