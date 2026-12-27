@@ -8,7 +8,7 @@ class PS2Runtime;
 //
 //   P3FES_WARP=<major>,<minor>[,<entry>[,<w3>[,<w4>]]]
 //       field warp: adminiChangeSeq(2, {major, minor, entry, w3, w4}, 0x1C, 0). Fields are F<major>_<minor> in
-//       DATA.CVM (e.g. 1,1 = dorm lounge, 6,1 = ...). <entry> is the spawn/entry-point id (default 0).
+//       DATA.CVM (e.g. 7,2 = dorm lounge, 1,1 = city map, 6,1 = ...). <entry> is the spawn/entry-point id (default 0).
 //   P3FES_WARP_TARTARUS=<floor>[,<arg>]
 //       Tartarus warp: adminiChangeSeq(5, {floor, arg}, 8, 0) = K_Seq_CallDungeon; floor 1 = entrance hall,
 //       2..399 = explorable floors (K_FldDungeon_IsCurrentFloorExplorable). Default arg 0.
@@ -40,6 +40,36 @@ class PS2Runtime;
 //                                     differs (battle damage / healing are undone), through the game's own datCalcSetHp
 //                                     (0x2FFD90). datCalcIsLowHp (0x30B5E0) calls "low" hp*100/maxHp < 26. Logs the
 //                                     first application with the max HP read back.
+// Live requests:
+//   P3FES_WARP_LIVE=1                 once a second, read and remove warp.req next to the log (on Vita ux0:data/p3fes/warp.req).
+//                                     One request per line, every line ended by a newline:
+//                                       field <major>,<minor>[,<entry>]   tartarus <floor>[,<arg>]   battle <encounter id>
+//                                       scene <major>,<minor>[,<n>]       story scene EVENT/E<major>_<minor>
+//                                       time <n>                          time of day 0..9, as datSetTime (0x16F150) stores it.
+//                                                                         Put a field line after it: a room picks its look and
+//                                                                         people when it loads. The day and the story do not move
+//                                       skip [<hex mesh id>,...]          leave those meshes out (none: draw all again)
+//                                       frames <n>                        log the draw lists of n frames, one frame in ten
+//                                       bones <0|1|2>                     bone matrices: guest code, native, native checked
+//                                       lookups <0|1|2>                   the same for the material user data lookups
+//                                       states <0|1|2>                    the same for the render state setters
+//                                       skin <0|1>                        1: kept state and bones for skinned characters
+//                                       hp <n>   sp <n>                   hold the protagonist's HP or SP at n, 0 lets go
+//                                       foehp <0|1>                       1: enemies take damage but lose no HP
+//                                       persona <id>[,<id>...]            put personas (1..255) into free slots, list the stock
+//                                       party <id>[,<id>[,<id>]]          the active party: 2 to 10, 0 nobody. hp and sp then hold for it too
+//                                       equip <slot>   wear <persona id>  equip that slot, or the slot with that persona
+//                                       compare                           switch the speedups off and on by itself, then profile
+//                                       profile                           log what every function costs, for 1000 frames
+//                                       mark                              a line in the log, to find a moment again
+//                                       pace <0|1>                        1: pictures are shown as far apart as their game frames began; 0: as soon as ready
+//                                       measure <0|1>                     0: the sampler, per-draw timers and long-frame lines rest
+//                                       fps <0|1>                         pictures per second in the corner
+//   P3FES_TEST_MENU=0                 leave out the test menu (p3fes_test_menu.h), which P3FES_WARP_LIVE=1 brings along
+//                                       peek <address>,<bytes>            log guest memory (hexadecimal with 0x), zero lines left out
+//                                       now                               do not wait for a field (leaves a black screen after a story boss)
+//                                     Requests for a scene, the time, party or stock wait for a live field; do not send one
+//                                     during an event or a menu. The others also work in a battle.
 // Shop: P3FES_WARP_SEQ=7,<shop id> (1 = Be Blue V accessories).
 namespace p3fes_debug_warp
 {

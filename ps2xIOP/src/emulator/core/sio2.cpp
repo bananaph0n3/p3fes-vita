@@ -1,10 +1,25 @@
 #include "sio2.h"
 
+#include <atomic>
 #include <algorithm>
+#include <array>
+#include <cerrno>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iostream>
+#include <map>
+#include <mutex>
+#include <thread>
+
+#if defined(__vita__)
+#include <psp2/kernel/threadmgr.h>
+#endif
+
+std::atomic<unsigned> g_ps2CardWrites{0u}; // how often the game has written to a memory card (story bot)
 
 namespace ps2x::iop::detail
 {
@@ -14,6 +29,103 @@ namespace ps2x::iop::detail
         constexpr uint8_t kModeMultitap = 0x21u;
         constexpr uint8_t kModeMemcard = 0x81u;
         constexpr uint32_t kCtrlStart = 0x1u;
+
+        // Writes the pages of the cards to their files, on a thread of its own. The game writes a save page by page, some thousand
+        // of them, and each used to go to the Vita's memory card at once: the picture stood still for 13 seconds per save (first
+        // logs of the story bot on the console). Now the pages of a moment go out together, neighbours in one piece. A page is on
+        // the way for half a second at most.
+        class PageWriter
+        {
+        public:
+            static constexpr uint32_t kPage = 528u;
+            static PageWriter &get()
+            {
+                static PageWriter *writer = new PageWriter; // never destroyed: the thread may still write while the program ends
+                return *writer;
+            }
+            void put(const std::string &path, const std::vector<uint8_t> &image, uint32_t offset, size_t size)
+            {
+                std::unique_lock<std::mutex> lock(m_mutex);
+                if (!m_started)
+                {
+                    m_started = true;
+                    std::thread([this] { run(); }).detach();
+                    std::atexit([] { get().flush(); });
+                }
+                Pages &pages = m_waiting[path];
+                for (uint32_t page = offset / kPage; page * kPage < offset + size; ++page)
+                {
+                    std::array<uint8_t, kPage> &copy = pages[page];
+                    const size_t from = size_t{page} * kPage, count = std::min<size_t>(kPage, image.size() - from);
+                    std::memcpy(copy.data(), image.data() + from, count);
+                }
+                m_wake.notify_all();
+            }
+            // Comes back when everything is in the files.
+            void flush()
+            {
+                std::unique_lock<std::mutex> lock(m_mutex);
+                m_hurry = true;
+                m_wake.notify_all();
+                m_done.wait_for(lock, std::chrono::seconds(20), [this] { return m_waiting.empty() && !m_busy; });
+                m_hurry = false;
+            }
+
+        private:
+            using Pages = std::map<uint32_t, std::array<uint8_t, kPage>>;
+            void run()
+            {
+#if defined(__vita__)
+                sceKernelChangeThreadPriority(sceKernelGetThreadId(), 170);
+                sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), 0x10000); // core 0: not the game's
+#endif
+                std::unique_lock<std::mutex> lock(m_mutex);
+                for (;;)
+                {
+                    m_wake.wait(lock, [this] { return !m_waiting.empty(); });
+                    m_wake.wait_for(lock, std::chrono::milliseconds(400), [this] { return m_hurry; }); // more will come
+                    std::map<std::string, Pages> now;
+                    now.swap(m_waiting);
+                    m_busy = true;
+                    lock.unlock();
+                    for (const auto &[path, pages] : now)
+                        write(path, pages);
+                    lock.lock();
+                    m_busy = false;
+                    m_done.notify_all();
+                }
+            }
+            static void write(const std::string &path, const Pages &pages)
+            {
+                std::FILE *file = std::fopen(path.c_str(), "r+b");
+                if (!file)
+                {
+                    std::cerr << "[SIO2] cannot open the memory card " << path << " for writing" << std::endl;
+                    return;
+                }
+                bool good = true;
+                std::vector<uint8_t> piece;
+                for (auto page = pages.begin(); page != pages.end();)
+                {
+                    const uint32_t first = page->first;
+                    piece.clear();
+                    for (uint32_t next = first; page != pages.end() && page->first == next; ++page, ++next)
+                    {
+                        const size_t left = MemoryCard::ImageSize - size_t{next} * kPage;
+                        piece.insert(piece.end(), page->second.begin(), page->second.begin() + static_cast<std::ptrdiff_t>(std::min<size_t>(kPage, left)));
+                    }
+                    good = std::fseek(file, static_cast<long>(first * kPage), SEEK_SET) == 0 && std::fwrite(piece.data(), 1u, piece.size(), file) == piece.size() && good;
+                }
+                good = std::fclose(file) == 0 && good;
+                if (!good)
+                    std::cerr << "[SIO2] memory card " << path << " could not be written" << std::endl;
+            }
+
+            std::mutex m_mutex;
+            std::condition_variable m_wake, m_done;
+            std::map<std::string, Pages> m_waiting;
+            bool m_started = false, m_busy = false, m_hurry = false;
+        };
     }
 
     // ---------------------------------------------------------------------------------------------------------------
@@ -21,21 +133,37 @@ namespace ps2x::iop::detail
 
     void MemoryCard::insert(std::string path)
     {
+        PageWriter::get().flush();
         m_path = std::move(path);
         m_present = true;
         m_loaded = false;
         m_fileExists = false;
-        m_file.reset();
         m_image.clear();
         m_address = 0;
         terminator = 0x55u;
+        if (m_path.empty())
+            return;
+
+        // Probe before advertising the card, without allocating its 8 MiB image.
+        // An absent file or empty placeholder can be initialized on first write.
+        // Never format a truncated file or one we could not inspect.
+        if (std::FILE *file = std::fopen(m_path.c_str(), "rb"))
+        {
+            const long length = std::fseek(file, 0, SEEK_END) == 0 ? std::ftell(file) : -1L;
+            std::fclose(file);
+            m_present = length == 0 || length >= static_cast<long>(ImageSize);
+        }
+        else
+            m_present = errno == ENOENT;
+        if (!m_present)
+            std::cerr << "[SIO2] refusing short or unreadable memory card " << m_path << std::endl;
     }
 
     void MemoryCard::eject()
     {
+        PageWriter::get().flush();
         m_present = false;
         m_loaded = false;
-        m_file.reset();
         m_image.clear();
     }
 
@@ -45,13 +173,24 @@ namespace ps2x::iop::detail
             return;
         m_loaded = true;
         m_image.assign(ImageSize, 0xFFu); // unformatted
-        if (m_path.empty())
+        if (!m_present || m_path.empty())
             return;
         std::ifstream file(m_path, std::ios::binary);
         if (!file)
+        {
+            if (errno != ENOENT)
+                m_present = false;
             return;
-        m_fileExists = true;
+        }
         file.read(reinterpret_cast<char *>(m_image.data()), static_cast<std::streamsize>(m_image.size()));
+        // An empty placeholder needs the full erased image on first write. Seeking
+        // straight to the target page would leave zeroes in the preceding pages.
+        m_fileExists = file.gcount() == static_cast<std::streamsize>(m_image.size());
+        if (file.bad() || (!m_fileExists && (!file.eof() || file.gcount() != 0)))
+        {
+            m_present = false;
+            std::cerr << "[SIO2] memory card read failed or image shortened " << m_path << std::endl;
+        }
     }
 
     const std::vector<uint8_t> &MemoryCard::image()
@@ -78,55 +217,39 @@ namespace ps2x::iop::detail
             std::cerr << "[SIO2] memory card created at " << m_path << std::endl;
             return;
         }
-        if (!m_file)
-        {
-            std::FILE *raw = std::fopen(m_path.c_str(), "r+b");
-            if (!raw)
-            {
-                std::cerr << "[SIO2] cannot open the memory card " << m_path << " for writing" << std::endl;
-                return;
-            }
-            m_file.reset(raw, [](std::FILE *f) { std::fclose(f); });
-        }
-        // The card image is under 2 GB, so a long offset is enough on every platform.
-        if (std::fseek(m_file.get(), static_cast<long>(offset), SEEK_SET) != 0)
-            return;
-        std::fwrite(m_image.data() + offset, 1, size, m_file.get());
-        std::fflush(m_file.get());
+        PageWriter::get().put(m_path, m_image, offset, size);
+        g_ps2CardWrites.fetch_add(1u, std::memory_order_relaxed);
     }
 
     void MemoryCard::read(uint8_t *destination, size_t size)
     {
         load();
-        for (size_t i = 0; i < size; ++i)
-        {
-            const uint32_t offset = m_address + static_cast<uint32_t>(i);
-            destination[i] = offset < ImageSize ? m_image[offset] : 0xFFu;
-        }
-        m_address += static_cast<uint32_t>(size);
+        const size_t count = std::min<size_t>(size, ImageSize - m_address);
+        if (count)
+            std::copy_n(m_image.data() + m_address, count, destination);
+        if (size > count)
+            std::fill_n(destination + count, size - count, uint8_t{0xFFu});
+        m_address += static_cast<uint32_t>(count);
     }
 
     void MemoryCard::write(const uint8_t *source, size_t size)
     {
         load();
         const uint32_t start = m_address;
-        if (start >= ImageSize)
-        {
-            m_address += static_cast<uint32_t>(size);
+        if (!m_present || start >= ImageSize)
             return;
-        }
         const size_t count = std::min<size_t>(size, ImageSize - start);
         for (size_t i = 0; i < count; ++i)
             m_image[start + i] &= source[i];
         persist(start, count);
-        m_address += static_cast<uint32_t>(size);
+        m_address += static_cast<uint32_t>(count);
     }
 
     void MemoryCard::eraseBlock()
     {
         load();
         const uint32_t start = m_address;
-        if (start >= ImageSize)
+        if (!m_present || start >= ImageSize)
             return;
         const size_t count = std::min<size_t>(RawPageSize * PagesPerBlock, ImageSize - start);
         std::fill_n(m_image.begin() + start, count, uint8_t{0xFFu});
@@ -187,7 +310,8 @@ namespace ps2x::iop::detail
         if (path.empty())
             return;
         m_cards[port].insert(path);
-        std::cerr << "[SIO2] memory card in slot " << (port + 1u) << ": " << path << std::endl;
+        if (m_cards[port].present())
+            std::cerr << "[SIO2] memory card in slot " << (port + 1u) << ": " << path << std::endl;
     }
 
     uint32_t Sio2::read32(uint32_t physical)
@@ -540,4 +664,10 @@ namespace ps2x::iop::detail
         for (size_t i = 0; i < bytes; ++i)
             destination[i] = readFifo();
     }
+}
+
+// Before the program ends without its usual way out.
+void ps2FlushMemoryCards()
+{
+    ps2x::iop::detail::PageWriter::get().flush();
 }

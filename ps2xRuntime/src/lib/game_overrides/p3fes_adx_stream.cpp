@@ -8,6 +8,9 @@
 #include <mutex>
 #include <set>
 #include <utility>
+#if defined(PLATFORM_VITA)
+#include <psp2/io/stat.h>
+#endif
 
 #if defined(_WIN32)
 #define P3FES_FSEEK64(f, off, whence) _fseeki64((f), static_cast<__int64>(off), (whence))
@@ -52,7 +55,11 @@ namespace p3fes_native_bgm::detail
         {
             if (P3FES_FSEEK64(file, 0, SEEK_END) != 0)
                 return false;
-            const long long end = static_cast<long long>(std::ftell(file));
+            #if defined(_WIN32)
+        const auto end = _ftelli64(file);
+#else
+        const auto end = ftello(file);
+#endif
             if (end < 0)
                 return false;
             length = static_cast<uint64_t>(end);
@@ -128,8 +135,16 @@ namespace p3fes_native_bgm::detail
         } closer{file};
 
         uint64_t cvmSize = 0u;
+#if defined(PLATFORM_VITA)
+        // DATA.CVM is larger than signed 32-bit off_t.
+        SceIoStat info{};
+        if (sceIoGetstat(cvmPath.c_str(), &info) < 0)
+            return false;
+        cvmSize = info.st_size;
+#else
         if (!fileLength(file, cvmSize))
             return false;
+#endif
 
         // The ROFS header is followed by an ISO9660 image whose PVD sits at
         // sector 16 of the image; scan for it like p3fes_unpack.open_cvm.
@@ -259,9 +274,12 @@ namespace p3fes_native_bgm::detail
 
     void AdxStreamReader::close()
     {
+        memory_ = nullptr;
         if (file_)
         {
-            std::fclose(file_);
+            if (!borrowed_)
+                std::fclose(file_);
+            borrowed_ = false;
             file_ = nullptr;
         }
         metadata_ = {};
@@ -308,10 +326,36 @@ namespace p3fes_native_bgm::detail
         return true;
     }
 
+    bool AdxStreamReader::openBorrowed(std::FILE *file, uint64_t offset, uint64_t size, bool resample)
+    {
+        close();
+        file_ = file;
+        borrowed_ = true;
+        fileBase_ = offset;
+        fileSize_ = size;
+        if (file && parseHeader(size, resample))
+            return true;
+        close();
+        return false;
+    }
+
+    bool AdxStreamReader::openMemory(const uint8_t *data, size_t size)
+    {
+        close();
+        memory_ = data;
+        fileBase_ = 0;
+        fileSize_ = size;
+        if (data && parseHeader(size, true)) return true;
+        close();
+        return false;
+    }
+
     bool AdxStreamReader::parseHeader(uint64_t size, bool resampleTo48k)
     {
         uint8_t h[0x40];
-        if (size < sizeof(h) || !readAtOffset(file_, fileBase_, h, sizeof(h)))
+        if (size < sizeof(h)) return false;
+        if (memory_) std::memcpy(h, memory_, sizeof(h));
+        else if (!readAtOffset(file_, fileBase_, h, sizeof(h)))
             return false;
         if (be16(h) != 0x8000u)
             return false;
@@ -437,7 +481,7 @@ namespace p3fes_native_bgm::detail
     bool AdxStreamReader::seekData(uint64_t rel)
     {
         chunkPos_ = chunkLen_ = 0u;
-        if (P3FES_FSEEK64(file_, fileBase_ + rel, SEEK_SET) != 0)
+        if (!memory_ && P3FES_FSEEK64(file_, fileBase_ + rel, SEEK_SET) != 0)
             return false;
         filePos_ = rel;
         return true;
@@ -445,6 +489,13 @@ namespace p3fes_native_bgm::detail
 
     bool AdxStreamReader::readBytes(uint8_t *dst, uint32_t count)
     {
+        if (memory_)
+        {
+            if (filePos_ + count > regionEnd_) return false;
+            std::memcpy(dst, memory_ + filePos_, count);
+            filePos_ += count;
+            return true;
+        }
         if (chunkLen_ - chunkPos_ < count)
         {
             const uint32_t remaining = chunkLen_ - chunkPos_;
@@ -668,7 +719,7 @@ namespace p3fes_native_bgm::detail
     {
         framesRead = 0u;
         finished = false;
-        if (!file_ || !destination || frameCapacity == 0u)
+        if (!isOpen() || !destination || frameCapacity == 0u)
             return false;
 
         if (!resample_)

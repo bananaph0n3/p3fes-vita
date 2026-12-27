@@ -53,6 +53,11 @@ namespace ps2x
         // untouched.
         ReallocResult reallocate(uint32_t addr, uint32_t newSize, uint32_t alignment);
 
+        // Blocks of this size and more are taken from the upper end of the memory (the highest free block that fits, at its end),
+        // the others from the lower end as before. A game that runs for hours leaves small blocks behind all over the place, and
+        // after two hours no room was left in one piece for the 1.8 MB of a place. 0: everything from the lower end.
+        void setLarge(uint32_t size) { m_large = size; }
+
         bool anyUsed() const { return m_usedCount != 0u; }
         uint32_t highWater() const { return m_highWater; }
         uint32_t base() const { return m_base; }
@@ -62,6 +67,14 @@ namespace ps2x
         uint32_t largestFreeBlock() const { return m_root ? m_nodes[m_root].maxFree : 0u; }
         // Size of the used block starting at addr, 0 if none.
         uint32_t usedBlockSize(uint32_t addr) const;
+
+        // Debug: calls visit(address, size, free) for every block in address order.
+        template <class Visit>
+        void each(const Visit &visit) const
+        {
+            for (uint32_t n = m_head; n != 0u; n = m_nodes[n].next)
+                visit(m_nodes[n].addr, m_nodes[n].size, m_nodes[n].free);
+        }
 
         // Debug / test: checks every structural invariant. Returns false (and a reason) on corruption.
         bool validate(const char **why = nullptr) const;
@@ -93,6 +106,7 @@ namespace ps2x
         uint32_t treapErase(uint32_t t, uint32_t key);
         void treapUpdate(uint32_t t, uint32_t oldKey, uint32_t newKey, uint32_t newSize);
         uint32_t findFit(uint32_t t, uint32_t size, uint32_t alignment) const;
+        uint32_t findLastFit(uint32_t t, uint32_t size, uint32_t alignment) const;
         static bool fits(const Node &node, uint32_t size, uint32_t alignment);
 
         // used-block hash
@@ -114,6 +128,7 @@ namespace ps2x
         uint32_t m_root = 0;
         uint32_t m_head = 0;
         uint32_t m_rng = 0x9E3779B9u;
+        uint32_t m_large = 0;
         uint32_t m_base = 0;
         uint32_t m_limit = 0;
         uint32_t m_highWater = 0;

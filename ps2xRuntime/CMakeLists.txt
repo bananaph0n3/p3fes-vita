@@ -471,14 +471,46 @@ add_library(ps2_runtime ${PS2X_RUNTIME_LIBRARY_TYPE}
     src/lib/game_overrides/p3fes_native_math.cpp
     src/lib/game_overrides/p3fes_native_rw_math.cpp
     src/lib/game_overrides/p3fes_native_hanim.cpp
+    src/lib/game_overrides/p3fes_native_adx_decode.cpp
+    src/lib/game_overrides/p3fes_native_user_data.cpp
+    src/lib/game_overrides/p3fes_native_unswizzle.cpp
+    src/lib/game_overrides/p3fes_native_setup.cpp
+    src/lib/game_overrides/p3fes_native_battle.cpp
+    src/lib/game_overrides/p3fes_native_frames.cpp
+    src/lib/game_overrides/p3fes_native_packets.cpp
+    src/lib/game_overrides/p3fes_native_visibility.cpp
+    src/lib/game_overrides/p3fes_native_draw_lists.cpp
+    src/lib/game_overrides/p3fes_native_haze.cpp
+    src/lib/game_overrides/p3fes_native_characters.cpp
+    src/lib/game_overrides/p3fes_double_math.cpp
+    src/lib/game_overrides/p3fes_native_shadows.cpp
+    src/lib/game_overrides/p3fes_native_rooms.cpp
+    src/lib/game_overrides/p3fes_native_floors.cpp
+    src/lib/game_overrides/p3fes_native_streams.cpp
+    src/lib/game_overrides/p3fes_native_outlines.cpp
+    src/lib/game_overrides/p3fes_native_geometry.cpp
+    src/lib/game_overrides/p3fes_native_haze_life.cpp
+    src/lib/game_overrides/p3fes_native_panels.cpp
+    src/lib/game_overrides/p3fes_story_bot.cpp
+    src/lib/game_overrides/p3fes_call_trace.cpp
+    src/lib/game_overrides/p3fes_hd_textures.cpp
+    src/lib/game_overrides/p3fes_native_shapes.cpp
+    src/lib/game_overrides/p3fes_native_glyphs.cpp
+    src/lib/game_overrides/p3fes_native_collision.cpp
+    src/lib/game_overrides/p3fes_native_overlays.cpp
+    src/lib/game_overrides/p3fes_native_loading.cpp
+    src/lib/game_overrides/p3fes_native_model_matrices.cpp
     src/lib/game_overrides/p3fes_native_frame_cuts.cpp
     src/lib/game_overrides/p3fes_native_dialogue.cpp
     src/lib/game_overrides/p3fes_native_ui.cpp
     src/lib/game_overrides/p3fes_native_fnprof.cpp
     src/lib/game_overrides/p3fes_native_leaf.cpp
     src/lib/game_overrides/p3fes_native_ymisc.cpp
+    src/lib/game_overrides/p3fes_party_control.cpp
+    src/lib/game_overrides/p3fes_config_menu.cpp
     src/lib/game_overrides/p3fes_native_effects.cpp
     src/lib/game_overrides/p3fes_debug_warp.cpp
+    src/lib/game_overrides/p3fes_test_menu.cpp
     src/lib/gs/ps2_gif_arbiter.cpp
     src/lib/ps2_audio.cpp
     src/lib/ps2_audio_vag.cpp
@@ -573,13 +605,26 @@ target_sources(ps2_runtime PRIVATE
     ${KERNEL_SRC_FILES}
 )
 
-file(GLOB RUNNER_SRC_FILES CONFIGURE_DEPENDS
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/runner/*.cpp"
-)
+# The local Windows build keeps generated files in the ignored build tree.
+# Release builds still use the split src/runner and include directories.
+set(PS2X_RECOMP_OUTPUT "" CACHE PATH "Directory containing generated runner sources and headers")
+if(PS2X_RECOMP_OUTPUT)
+    set(PS2X_RUNNER_DIR "${PS2X_RECOMP_OUTPUT}")
+    set(PS2X_RUNNER_HEADERS "${PS2X_RECOMP_OUTPUT}")
+    foreach(required IN ITEMS register_functions.cpp ps2_recompiled_functions.h ps2_recompiled_stubs.h)
+        if(NOT EXISTS "${PS2X_RECOMP_OUTPUT}/${required}")
+            message(FATAL_ERROR "Missing ${required} in PS2X_RECOMP_OUTPUT")
+        endif()
+    endforeach()
+else()
+    set(PS2X_RUNNER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/runner")
+    set(PS2X_RUNNER_HEADERS "${CMAKE_CURRENT_SOURCE_DIR}/include")
+endif()
+file(GLOB RUNNER_SRC_FILES CONFIGURE_DEPENDS "${PS2X_RUNNER_DIR}/*.cpp")
 
-set(RUNNER_MAIN_CPP "${CMAKE_CURRENT_SOURCE_DIR}/src/runner/main.cpp")
+set(RUNNER_MAIN_CPP "${PS2X_RUNNER_DIR}/main.cpp")
 set(ROOT_MAIN_CPP "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp")
-set(PS2X_REGISTER_FUNCTIONS_CPP "${CMAKE_CURRENT_SOURCE_DIR}/src/runner/register_functions.cpp")
+set(PS2X_REGISTER_FUNCTIONS_CPP "${PS2X_RUNNER_DIR}/register_functions.cpp")
 
 if(EXISTS "${RUNNER_MAIN_CPP}")
     list(APPEND RUNNER_SRC_FILES "${RUNNER_MAIN_CPP}")
@@ -636,6 +681,9 @@ else()
 endif()
 
 target_include_directories(ps2EntryRunner PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+if(PS2X_RECOMP_OUTPUT)
+    target_include_directories(ps2EntryRunner BEFORE PRIVATE "${PS2X_RECOMP_OUTPUT}")
+endif()
 
 if(PS2X_ENABLE_RUNNER_UNITY_BUILD)
     # Keep the hand-written runner entry point out of the generated-code unity
@@ -683,8 +731,8 @@ if(PS2X_ENABLE_RUNNER_PCH)
     )
 
     foreach(PS2X_RUNNER_GENERATED_HEADER IN ITEMS
-        "${CMAKE_CURRENT_SOURCE_DIR}/include/ps2_recompiled_functions.h"
-        "${CMAKE_CURRENT_SOURCE_DIR}/include/ps2_recompiled_stubs.h")
+        "${PS2X_RUNNER_HEADERS}/ps2_recompiled_functions.h"
+        "${PS2X_RUNNER_HEADERS}/ps2_recompiled_stubs.h")
         if(EXISTS "${PS2X_RUNNER_GENERATED_HEADER}")
             list(APPEND PS2X_RUNNER_PCH_HEADERS "${PS2X_RUNNER_GENERATED_HEADER}")
         endif()

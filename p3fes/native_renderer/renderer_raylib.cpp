@@ -1347,6 +1347,13 @@ template <typename Viewport, typename Fit>
             blendSrcRgb = GL_DST_ALPHA;
             blendDstRgb = GL_ONE;
             break;
+        case ScreenBlend::DestinationAlphaSubtractive:
+            rlEnableColorBlend();
+            rlSetBlendFactors(RL_DST_ALPHA, RL_ONE, RL_FUNC_REVERSE_SUBTRACT);
+            rlSetBlendMode(RL_BLEND_CUSTOM);
+            blendSrcRgb = GL_DST_ALPHA;
+            blendDstRgb = GL_ONE;
+            break;
         case ScreenBlend::DestinationAlpha:
             rlEnableColorBlend();
             rlSetBlendFactors(RL_DST_ALPHA, RL_ONE_MINUS_DST_ALPHA, RL_FUNC_ADD);

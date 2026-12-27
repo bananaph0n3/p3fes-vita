@@ -1,5 +1,6 @@
 #pragma once
 
+#include "p3fes_quick_rows.h"
 #include "p3fes_rw_matrix_math.h"
 
 #include <algorithm>
@@ -197,5 +198,58 @@ namespace p3fes_skin_palette_math
                                         inverseBind[i].data(), out[i].data());
         // Not finite somewhere: let the caller fall back, as the exact multiply did.
         return finite;
+    }
+
+    enum class QuickPalette { Done, BadFrame, Unusual };
+    // framePaletteEntry for the bones in `used` (null: all), read where they lie: the nodes (16 bytes each, the frame at +0xC), the
+    // world matrices of the frames (+0x50) and the inverse bind matrices. Without nodes the world matrices lie in a row at `worlds`. The other entries stay as they are. Unusual: an entry is
+    // not finite or has a denormal number, the caller goes the careful way.
+    inline QuickPalette quickFramePalette(const std::uint8_t *ram, std::uint32_t ramSize, std::uint32_t nodes, std::uint32_t worlds, std::uint32_t binds,
+                                          const std::uint32_t *used, std::uint32_t count, const Matrix &inverseAtomicLtm, Matrix *out)
+    {
+        using namespace p3fes_quick_rows;
+        const auto word = [ram](std::uint32_t a) { std::uint32_t v; std::memcpy(&v, ram + a, 4u); return v; };
+        const V to[4] = {load(&inverseAtomicLtm[0]), load(&inverseAtomicLtm[4]), load(&inverseAtomicLtm[8]), load(&inverseAtomicLtm[12])};
+        const I corner = lanes(0u, 0u, 0u, 0xffffffffu);
+        const float ends[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+        const V none = load(ends), one = load(ends + 4);
+        I usual = bits(0xffffffffu);
+        for (std::uint32_t first = 0u; first < count; first += 32u)
+        {
+            std::uint32_t left = used ? used[first / 32u] : 0xffffffffu;
+            if (count - first < 32u)
+                left &= (1u << (count - first)) - 1u;
+            while (left != 0u)
+            {
+                const std::uint32_t bone = first + static_cast<std::uint32_t>(__builtin_ctz(left));
+                left &= left - 1u;
+                const std::uint32_t frame = nodes ? word(nodes + 16u * bone + 0xCu) : 1u;
+                if (frame == 0u || frame > ramSize - 0x90u)
+                    return QuickPalette::BadFrame;
+                const std::uint8_t *world = ram + (nodes ? frame + 0x50u : worlds + 64u * bone);
+                if (left != 0u)
+                {
+                    const std::uint32_t next = first + static_cast<std::uint32_t>(__builtin_ctz(left));
+                    const std::uint32_t after = nodes ? (word(nodes + 16u * next + 0xCu) & (ramSize - 1u)) + 0x50u : worlds + 64u * next;
+                    __builtin_prefetch(ram + after);
+                    __builtin_prefetch(ram + after + 0x20u);
+                    __builtin_prefetch(ram + binds + 64u * next);
+                    __builtin_prefetch(ram + binds + 64u * next + 32u);
+                }
+                V bind[4], ltm[4], middle[4], entry[4];
+                for (int k = 0; k < 4; ++k)
+                    bind[k] = load(ram + binds + 64u * bone + 16u * k), ltm[k] = load(world + 16 * k);
+                product(bind, ltm, middle);
+                product(middle, to, entry);
+                float *row = out[bone].data();
+                for (int k = 0; k < 4; ++k)
+                {
+                    const I size = absolute(entry[k]);
+                    usual = both(usual, either(corner, either(zero(size), within(size, 0x00800000u, 0x7effffffu))));
+                    store(row + 4 * k, pick(corner, k == 3 ? one : none, entry[k]));
+                }
+            }
+        }
+        return allSet(usual) ? QuickPalette::Done : QuickPalette::Unusual;
     }
 } // namespace p3fes_skin_palette_math

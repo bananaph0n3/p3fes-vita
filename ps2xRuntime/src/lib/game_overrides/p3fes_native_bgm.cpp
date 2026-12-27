@@ -1,3 +1,4 @@
+#include "p3fes_voices.h"
 #include "p3fes_native_bgm.h"
 #include "p3fes_native_bgm_internal.h"
 #include "p3fes_adx_stream.h"
@@ -507,9 +508,134 @@ namespace p3fes_native_bgm
                 g_controller.join();
         }
 
+        // Only one AudioSink may own the Vita port and rotating buffers.
+        // Music takes precedence. A solo stream yields at the next block.
+        std::mutex portMutex;
+        std::atomic<bool> musicWantsPort{false}, shuttingDown{false};
+        std::thread solo;
+        std::condition_variable soloWake;
+
+        bool mixAmbience(int16_t *pcm)
+        {
+            std::unique_lock<std::mutex> lock(detail::ambienceMutex);
+            const bool active = detail::ambience.reader || detail::voices.playing();
+            if (active)
+            {
+                detail::ambience.mix(pcm, kFramesPerBuffer);
+                for (auto &v : detail::voices.slots)
+                {
+                    const bool wasPlaying = v.active();
+                    v.mix(pcm, kFramesPerBuffer);
+                    if (wasPlaying && !v.active()) ++detail::voices.ended;
+                }
+            }
+            lock.unlock();
+            // Optional diagnostic of the actual native mix, after voice gain.
+            static FILE *dump = []() -> FILE * {
+                auto path = std::getenv("P3FES_MIX_DUMP");
+                return path && *path ? std::fopen(path, "wb") : nullptr;
+            }();
+            if (dump) std::fwrite(pcm, sizeof(int16_t) * 2, kFramesPerBuffer, dump);
+            return active;
+        }
+
+        void soloLoop()
+        {
+            std::array<int16_t, kFramesPerBuffer * kChannels> pcm;
+            while (!shuttingDown)
+            {
+                {
+                    std::unique_lock<std::mutex> lock(detail::ambienceMutex);
+                    soloWake.wait(lock, [] { return shuttingDown ||
+                        (!musicWantsPort && (detail::ambience.reader || detail::voices.playing())); });
+                }
+                std::lock_guard<std::mutex> port(portMutex);
+                if (shuttingDown || musicWantsPort)
+                    continue;
+                AudioSink sink;
+                bool ok = sink.open();
+                if (ok)
+                {
+                    while (!musicWantsPort && !shuttingDown)
+                    {
+                        pcm.fill(0);
+                        if (!mixAmbience(pcm.data()))
+                            break;
+                        if (!sink.output(pcm.data()))
+                        {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    sink.close();
+                }
+                if (!ok)
+                {
+                    std::lock_guard<std::mutex> lock(detail::ambienceMutex);
+                    for (auto &v : detail::voices.slots)
+                        if (v.active())
+                        {
+                            v.stop(0);
+                            v.gain.failed = true;
+                        }
+                    detail::ambience.failed = true;
+                    detail::ambience.stop();
+                }
+            }
+        }
+
+        struct MusicPort
+        {
+            MusicPort() { musicWantsPort = true; portMutex.lock(); }
+            ~MusicPort()
+            {
+                portMutex.unlock();
+                std::lock_guard<std::mutex> lock(detail::ambienceMutex);
+                musicWantsPort = false;
+                soloWake.notify_one();
+            }
+        };
+    }
+
+    namespace detail
+    {
+        std::mutex ambienceMutex;
+        Ambience ambience;
+        VoiceBank voices;
+
+        // Called by the EE thread with ambienceMutex held.
+        bool ensureAmbienceOutput()
+        {
+            try
+            {
+                if (!solo.joinable())
+                    solo = std::thread(soloLoop);
+                soloWake.notify_one();
+                return true;
+            }
+            catch (...) { return false; }
+        }
+    }
+
+    namespace
+    {
         struct ShutdownGuard
         {
-            ~ShutdownGuard() { stopController(); stopLocked(); }
+            ~ShutdownGuard()
+            {
+                {
+                    std::lock_guard<std::mutex> lock(detail::ambienceMutex);
+                    shuttingDown = true;
+                    detail::voices.quitting = true;
+                    detail::voices.wake.notify_one();
+                    soloWake.notify_one();
+                }
+                if (detail::voices.worker.joinable()) detail::voices.worker.join();
+                stopController();
+                stopLocked();
+                if (solo.joinable())
+                    solo.join();
+            }
         };
         ShutdownGuard g_shutdownGuard;
 
@@ -532,6 +658,7 @@ namespace p3fes_native_bgm
 #endif
             const char *diagEnv = std::getenv("P3FES_RESOURCE_DIAG");
             const bool diagnostics = diagEnv && diagEnv[0] == '1' && diagEnv[1] == '\0';
+            MusicPort port;
             AudioSink sink;
             if (!sink.open())
             {
@@ -704,7 +831,14 @@ namespace p3fes_native_bgm
                         wasPaused = true;
                         pauseStart = std::chrono::steady_clock::now();
                     }
-                    std::this_thread::sleep_for(std::chrono::milliseconds(8));
+                    samples.fill(0);
+                    if (mixAmbience(samples.data()))
+                    {
+                        if (!sink.output(samples.data()))
+                            break;
+                    }
+                    else
+                        std::this_thread::sleep_for(std::chrono::milliseconds(8));
                     continue;
                 }
                 if (wasPaused)
@@ -779,6 +913,7 @@ namespace p3fes_native_bgm
                     fadeFinished = fade <= 0.0f;
                 }
                 applyGain(samples, gain);
+                mixAmbience(samples.data());
                 for (const int16_t sample : samples)
                     peak = std::max(peak, static_cast<int>(sample < 0 ? -sample : sample));
 

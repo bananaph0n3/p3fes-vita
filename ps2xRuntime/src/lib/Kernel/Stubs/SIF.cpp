@@ -765,6 +765,10 @@ namespace ps2_stubs
             for (uint32_t i = 0; i < pendingCount; ++i)
             {
                 const Ps2SifDmaTransfer &xfer = pending[i];
+                // With the IOP on its own thread the game does not wait for it: on the PS2 a DMA runs beside the EE too
+                if (std::vector<uint8_t> sent(static_cast<uint32_t>(xfer.size));
+                    readEeRange(rdram, xfer.src, sent.data(), sent.size()) && PS2IopTransport::postTransfer(runtime, xfer.src, xfer.dest, sent))
+                    continue;
                 if (runtime)
                 {
                     PS2IopTransport::notifyTransfer(runtime, rdram, {

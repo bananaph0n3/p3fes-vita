@@ -43,6 +43,14 @@ struct StaticVertexCacheKey
                a.color == b.color && a.radius == b.radius && a.minusCosAngle == b.minusCosAngle;
     }
 
+    static bool sameDirections(const Matrix4 &a, const Matrix4 &b)
+    {
+        for (std::size_t i = 0; i < 11u; ++i)
+            if (i % 4u != 3u && a[i] != b[i])
+                return false;
+        return true;
+    }
+
     // Why a draw does not match the snapshot (bit set per differing input; 0 = reusable).
     enum Reason : unsigned
     {
@@ -72,18 +80,22 @@ struct StaticVertexCacheKey
         unsigned reasons = 0u;
         if (usedBones && palette && !skinMatches(*usedBones, *palette))
             reasons |= ReasonSkin;
-        if (model != currentModel)
-            reasons |= ReasonModel;
-        if (materialColor != currentMaterialColor || materialAmbient != material.ambient ||
-            materialDiffuse != material.diffuse)
+        // Without light the vertices only take the material's colour. Light needs the directions of the model matrix, a
+        // local light its place as well.
+        const bool lit = currentMeshLighting && state.lightingEnabled;
+        if (materialColor != currentMaterialColor ||
+            (lit && (materialAmbient != material.ambient || materialDiffuse != material.diffuse)))
             reasons |= ReasonMaterial;
-        if (meshLighting != currentMeshLighting || hasPrelight != currentHasPrelight ||
-            lightingEnabled != state.lightingEnabled)
+        if ((meshLighting && lightingEnabled) != lit || hasPrelight != currentHasPrelight)
             reasons |= ReasonLightingFlags;
-        if (ambientLight != state.ambientLight)
-            reasons |= ReasonAmbient;
         if (!equal(uvTransform, currentUvTransform))
             reasons |= ReasonUv;
+        if (!lit)
+            return reasons;
+        if (state.localLights.empty() ? !sameDirections(model, currentModel) : model != currentModel)
+            reasons |= ReasonModel;
+        if (ambientLight != state.ambientLight)
+            reasons |= ReasonAmbient;
         if (directionalLights.size() != state.directionalLights.size())
             reasons |= ReasonDirectional;
         else

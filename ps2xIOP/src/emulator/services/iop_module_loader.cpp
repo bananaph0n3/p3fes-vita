@@ -3,6 +3,7 @@
 #include "../core/iop_memory.h"
 #include "ps2x/iop/iop_subsystem.h"
 
+#include <iostream>
 #include <algorithm>
 #include <cstring>
 #include <limits>
@@ -296,6 +297,32 @@ namespace ps2x::iop::detail
             }
             return allSupported;
         }
+
+        // CRI_ADXI.IRX (the game's sound streams): when a stream is stopped and started again at once, its transfer can still ask
+        // for data from a ring buffer that has just been given back. The module then prints "E2004090212 : Specified handle is
+        // invalid." and its error function ends in `j self`: that thread spins for ever and the IOP is busy all the time (seen on
+        // the console and on the PC: from then on the game waited for it, 8 frames per second). Here a buffer that is gone gives
+        // an empty piece, as an unknown side already does, and the error function comes back.
+        void repairCriAdxi(IopMemory &memory, uint32_t base, uint32_t span)
+        {
+            constexpr uint32_t kGone = 0x6D3Cu, kError = 0xB140u, kSpin = 0xB15Cu;
+            if (span < 0xD000u || memory.read32(base + kError) != 0x27BDFFE8u || memory.read32(base + kError + 4u) != 0xAFBF0010u ||
+                memory.read32(base + kSpin) != (0x08000000u | ((base + kSpin) >> 2u & 0x03FFFFFFu)) || memory.read32(base + kSpin + 4u) != 0u ||
+                memory.read32(base + kSpin + 8u) != 0u || memory.read32(base + kSpin + 12u) != 0u ||
+                memory.read32(base + kGone - 8u) != 0x14400008u || memory.read32(base + kGone + 24u) != 0u)
+                return;
+            const uint32_t out = memory.read32(base + kGone + 20u); // j to the end of the function
+            if (out != (0x08000000u | ((base + 0x6F20u) >> 2u & 0x03FFFFFFu)))
+                return;
+            memory.write32(base + kSpin, 0x8FBF0010u);       // lw ra, 0x10(sp)
+            memory.write32(base + kSpin + 8u, 0x03E00008u);  // jr ra
+            memory.write32(base + kSpin + 12u, 0x27BD0018u); // addiu sp, sp, 0x18
+            memory.write32(base + kGone, 0xACE00004u);       // sw zero, 4(a3): length
+            memory.write32(base + kGone + 4u, 0xACE00000u);  // sw zero, 0(a3): address
+            memory.write32(base + kGone + 8u, out);
+            memory.write32(base + kGone + 12u, 0u);
+            std::cerr << "[ps2xIOP] CRI_ADXI: a sound buffer that is gone no longer stops the driver" << std::endl;
+        }
     }
 
     bool IopModuleLoader::readWholeHostFile(IopHost &host, std::string_view guestPath, std::vector<uint8_t> &bytes)
@@ -505,6 +532,8 @@ namespace ps2x::iop::detail
                                                       base,
                                                       isIopRelocatable,
                                                       memory);
+
+        repairCriAdxi(memory, base, span);
 
         result.base = base;
         result.size = span;

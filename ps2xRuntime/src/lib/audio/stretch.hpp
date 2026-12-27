@@ -106,6 +106,9 @@ public:
 
     // ---- emulation thread. `now` is seconds on one steady clock, the same one render() gets.
     void push(const std::int16_t *lr, std::size_t frames, double now);
+    // The caller left out (positive) or repeated (negative) this many frames of quiet sound to steer the queue. Without
+    // this the pipe would take it for a change in the speed of the game and stretch the sound.
+    void note_unheard(std::int64_t frames) { unheard_ += frames; }
     // Once per video frame, before the wait for the sound: how fast the game runs is measured between these.
     void frame(double now);
     // Seconds the emulation spent waiting for the sound (that is not slowness of the game).
@@ -151,6 +154,7 @@ private:
     std::size_t marks_next_ = 0, marks_count_ = 0;
     double alive_ = 0.0, last_push_t_ = -1.0, wait_since_ = 0.0;
     std::uint64_t pushed_ = 0, dropped_ = 0;
+    std::int64_t unheard_ = 0;  // see note_unheard()
 
     // device thread only
     double level_ms_ = -1.0, last_render_ = -1.0;

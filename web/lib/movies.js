@@ -35,7 +35,7 @@ const CORE_CDNS = [
 const SCALE =
   "scale=w='min(640,iw)':h='min(448,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2";
 
-function recipeArgs(input, output, { preset, threads } = {}) {
+export function recipeArgs(input, output, { preset, threads } = {}) {
   const args = ['-hide_banner', '-nostdin', '-y'];
   // Decoder threads (input option). Explicit counts keep the total below the 32-worker pool
   // of the mt core: with `auto` an x264 preset like veryfast on 8 cores dead-locked ffmpeg.

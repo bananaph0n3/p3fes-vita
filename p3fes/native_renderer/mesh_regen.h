@@ -167,6 +167,121 @@ inline std::uint8_t regenAlpha(std::uint8_t vertexAlpha, std::uint8_t materialAl
     return static_cast<std::uint8_t>((static_cast<unsigned int>(vertexAlpha) * materialAlpha + 127u) / 255u);
 }
 
+// What light needs of a vertex that does not bend: 16 instead of 56 bytes to read, and only the colour to write instead of a
+// GpuVertex. The Vita waited for that memory more than it calculated: 0.6 us a vertex, 15 ms a picture for the 150 plates of the
+// machine of August 6.
+struct LitVertex
+{
+    float normal[3];
+    std::uint8_t color[4];
+};
+static_assert(sizeof(LitVertex) == 16u);
+inline void litVertices(const Vertex *src, std::size_t count, std::vector<LitVertex> &out)
+{
+    out.resize(count);
+    for (std::size_t i = 0; i < count; ++i)
+        out[i] = {{src[i].normal[0], src[i].normal[1], src[i].normal[2]}, {src[i].color[0], src[i].color[1], src[i].color[2], src[i].color[3]}};
+}
+
+#if P3FES_REGEN_NEON
+// The colours of lit vertices, as regenerateVertices writes them (one step of 255 apart at most). `out` has room for `count`
+// rounded up to four.
+template <bool UsePrelight, int Lights>
+inline void litColors(const RegenContext &ctx, const LitVertex *src, std::uint32_t *out, std::size_t count)
+{
+    const float *m = ctx.model->data();
+    const float32x4_t zero = vdupq_n_f32(0.0f), one = vdupq_n_f32(1.0f), half = vdupq_n_f32(0.5f), tiny = vdupq_n_f32(1.0e-16f);
+    const float32x4_t ambR = vdupq_n_f32(ctx.ambient[0]), ambG = vdupq_n_f32(ctx.ambient[1]), ambB = vdupq_n_f32(ctx.ambient[2]);
+    const uint32x4_t byte = vdupq_n_u32(255u), materialAlpha = vdupq_n_u32(ctx.materialAlpha);
+    const auto block = [&](const LitVertex *from, std::uint32_t *to) {
+        const float32x4x4_t v = vld4q_f32(from->normal);
+        const uint32x4_t color = vreinterpretq_u32_f32(v.val[3]);
+        float32x4_t r = ambR, g = ambG, b = ambB;
+        if (UsePrelight)
+        {
+            r = vmlaq_n_f32(r, vcvtq_f32_u32(vandq_u32(color, byte)), 1.0f / 255.0f);
+            g = vmlaq_n_f32(g, vcvtq_f32_u32(vandq_u32(vshrq_n_u32(color, 8), byte)), 1.0f / 255.0f);
+            b = vmlaq_n_f32(b, vcvtq_f32_u32(vandq_u32(vshrq_n_u32(color, 16), byte)), 1.0f / 255.0f);
+        }
+        if (Lights > 0)
+        {
+            float32x4_t x = vmulq_n_f32(v.val[0], m[0]), y = vmulq_n_f32(v.val[0], m[1]), z = vmulq_n_f32(v.val[0], m[2]);
+            x = vmlaq_n_f32(x, v.val[1], m[4]);
+            y = vmlaq_n_f32(y, v.val[1], m[5]);
+            z = vmlaq_n_f32(z, v.val[1], m[6]);
+            x = vmlaq_n_f32(x, v.val[2], m[8]);
+            y = vmlaq_n_f32(y, v.val[2], m[9]);
+            z = vmlaq_n_f32(z, v.val[2], m[10]);
+            const float32x4_t len2 = vmaxq_f32(vmlaq_f32(vmlaq_f32(vmulq_f32(x, x), y, y), z, z), tiny);
+            float32x4_t inv = vrsqrteq_f32(len2);
+            inv = vmulq_f32(inv, vrsqrtsq_f32(vmulq_f32(len2, inv), inv));
+            inv = vmulq_f32(inv, vrsqrtsq_f32(vmulq_f32(len2, inv), inv));
+#pragma GCC unroll 4
+            for (int l = 0; l < Lights; ++l)
+            {
+                float32x4_t dot = vmulq_n_f32(x, ctx.lightX[l]);
+                dot = vmlaq_n_f32(dot, y, ctx.lightY[l]);
+                dot = vmlaq_n_f32(dot, z, ctx.lightZ[l]);
+                const float32x4_t diffuse = vmaxq_f32(vnegq_f32(vmulq_f32(dot, inv)), zero);
+                r = vmlaq_n_f32(r, diffuse, ctx.lightColor[l][0]);
+                g = vmlaq_n_f32(g, diffuse, ctx.lightColor[l][1]);
+                b = vmlaq_n_f32(b, diffuse, ctx.lightColor[l][2]);
+            }
+        }
+        const auto toByte = [&](float32x4_t c, float scale) {
+            c = vmulq_n_f32(vminq_f32(vmaxq_f32(c, zero), one), scale);
+            return vcvtq_u32_f32(vmlaq_n_f32(half, vminq_f32(c, one), 255.0f));
+        };
+        // (vertex alpha * material alpha + 127) / 255
+        const uint32x4_t a = vshrq_n_u32(vmulq_n_u32(vmlaq_u32(vdupq_n_u32(127u), vshrq_n_u32(color, 24), materialAlpha), 0x8081u), 23);
+        uint32x4_t packed = vsliq_n_u32(toByte(r, ctx.scale[0]), toByte(g, ctx.scale[1]), 8);
+        packed = vsliq_n_u32(packed, toByte(b, ctx.scale[2]), 16);
+        vst1q_u32(to, vsliq_n_u32(packed, a, 24));
+    };
+    std::size_t i = 0;
+    for (; i + 8u <= count; i += 8u) // two at once: one does its sums while the other waits for its own
+    {
+        __builtin_prefetch(src + i + 16u);
+        __builtin_prefetch(src + i + 18u);
+        __builtin_prefetch(src + i + 20u);
+        __builtin_prefetch(src + i + 22u);
+        block(src + i, out + i);
+        block(src + i + 4u, out + i + 4u);
+    }
+    for (; i + 4u <= count; i += 4u)
+        block(src + i, out + i);
+    if (i < count)
+    {
+        LitVertex rest[4];
+        for (std::size_t k = 0; k < 4u; ++k)
+            rest[k] = src[std::min(i + k, count - 1u)];
+        block(rest, out + i);
+    }
+}
+template <bool UsePrelight>
+inline void litColors(const RegenContext &ctx, const std::vector<LitVertex> &src, std::uint32_t *out)
+{
+    switch (ctx.lightCount)
+    {
+    case 0: litColors<UsePrelight, 0>(ctx, src.data(), out, src.size()); break;
+    case 1: litColors<UsePrelight, 1>(ctx, src.data(), out, src.size()); break;
+    case 2: litColors<UsePrelight, 2>(ctx, src.data(), out, src.size()); break;
+    case 3: litColors<UsePrelight, 3>(ctx, src.data(), out, src.size()); break;
+    default: litColors<UsePrelight, 4>(ctx, src.data(), out, src.size()); break;
+    }
+}
+inline void litColors(const RegenContext &ctx, const std::vector<LitVertex> &src, std::vector<std::uint32_t> &out)
+{
+    out.resize((src.size() + 3u) & ~std::size_t{3u});
+    if (ctx.usePrelight)
+        litColors<true>(ctx, src, out.data());
+    else
+        litColors<false>(ctx, src, out.data());
+}
+#else
+inline void litColors(const RegenContext &, const std::vector<LitVertex> &, std::vector<std::uint32_t> &) {} // prepareRegenContext says no
+#endif
+
 #if P3FES_REGEN_NEON
 struct ByteToUnit
 {

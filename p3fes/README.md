@@ -43,7 +43,7 @@ refuses an engine whose hash differs from the install's `game_abi.txt`.
 
 ## Status
 
-See the [project README](../README.md#status).
+See the [project README](../UPSTREAM_README.md#status).
 
 ## License
 

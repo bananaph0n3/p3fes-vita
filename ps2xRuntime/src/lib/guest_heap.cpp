@@ -266,6 +266,28 @@ namespace ps2x
         return 0u;
     }
 
+    uint32_t GuestHeap::findLastFit(uint32_t t, uint32_t size, uint32_t alignment) const
+    {
+        while (t && m_nodes[t].maxFree >= size)
+        {
+            const Node &n = m_nodes[t];
+            if (n.right && m_nodes[n.right].maxFree >= size)
+            {
+                const uint32_t r = findLastFit(n.right, size, alignment);
+                if (r)
+                {
+                    return r;
+                }
+            }
+            if (fits(n, size, alignment))
+            {
+                return t;
+            }
+            t = n.left;
+        }
+        return 0u;
+    }
+
     // ---- used-block hash ----------------------------------------------------------------------
 
     size_t GuestHeap::bucketOf(uint32_t addr) const
@@ -394,7 +416,8 @@ namespace ps2x
 
     uint32_t GuestHeap::allocateRounded(uint32_t allocSize, uint32_t alignment)
     {
-        const uint32_t t = findFit(m_root, allocSize, alignment);
+        const bool large = m_large != 0u && allocSize >= m_large;
+        const uint32_t t = large ? findLastFit(m_root, allocSize, alignment) : findFit(m_root, allocSize, alignment);
         if (!t)
         {
             return 0u;
@@ -404,7 +427,8 @@ namespace ps2x
         const uint32_t blockSize = m_nodes[t].size;
         const uint64_t blockEnd = static_cast<uint64_t>(blockAddr) + blockSize;
         const uint64_t mask = static_cast<uint64_t>(alignment) - 1u;
-        const uint32_t alignedAddr = static_cast<uint32_t>((static_cast<uint64_t>(blockAddr) + mask) & ~mask);
+        const uint32_t alignedAddr = large ? static_cast<uint32_t>((blockEnd - allocSize) & ~mask) // fits() has room for this one too
+                                           : static_cast<uint32_t>((static_cast<uint64_t>(blockAddr) + mask) & ~mask);
         const uint64_t allocEnd = static_cast<uint64_t>(alignedAddr) + allocSize;
         const uint32_t prefix = alignedAddr - blockAddr;
         const uint32_t suffix = static_cast<uint32_t>(blockEnd - allocEnd);

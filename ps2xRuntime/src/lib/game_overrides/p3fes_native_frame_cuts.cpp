@@ -1,5 +1,7 @@
 #include "p3fes_native_frame_cuts.h"
 #include "p3fes_native_dialogue.h"
+#include "p3fes_native_haze.h"
+#include "p3fes_native_packets.h"
 #include "p3fes_native_ui.h"
 #include "p3fes_native_texture_access.h"
 
@@ -395,6 +397,48 @@ namespace p3fes_native_frame_cuts
             g_mcFree[g_mcPending.socket] = {g_mcGeneration, static_cast<int32_t>(getRegU32(ctx, 2))};
         }
 
+        // ---- 1c. the card thread lets the game have its turn (sceMc2SifCallback, 0x51AE38) ----
+        //
+        // libmc2's thread (priority 1) sends a card command and waits for the callback to signal it.
+        // On the PS2 the card takes a while and the rest of the game runs meanwhile. Here the command
+        // is done when the call returns, so the thread never waits: a save held the picture for
+        // seconds. Once it has had kMcSliceMs in one go, the signal comes by an alarm 10 ms later
+        // instead (the callback only signals the semaphore, so it serves as the alarm handler). The
+        // card is written as before, only the next command comes later. Only while the card is being
+        // written, seen by the write hooks of 1b (loading stays as fast): no P3FES_CUT_MCFREE, no rest.
+        // P3FES_CUT_MCYIELD=0 disables it.
+        constexpr uint32_t kMcCallDone = 0x0051AE38u;
+        constexpr uint16_t kMcRestTicks = 157u;      // H-blanks
+        constexpr uint32_t kMcRestMark = 0x4D435253u; // the alarm's own call, in $a2
+        constexpr std::chrono::milliseconds kMcSliceMs{5}, kMcNewBurst{50}, kMcWriting{500};
+        GuestFunction g_mcDoneOriginal = nullptr;
+        std::chrono::steady_clock::time_point g_mcRested{}, g_mcLastDone{}, g_mcWrote{};
+        uint64_t g_mcRests = 0u, g_mcSeen = 1u; // g_mcSeen: g_mcGeneration at the last call
+
+        void mcCallDoneHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            if (!ctx)
+                return;
+            const auto now = std::chrono::steady_clock::now();
+            const bool rested = getRegU32(ctx, 6) == kMcRestMark;
+            if (rested || now - g_mcLastDone > kMcNewBurst)
+                g_mcRested = now;
+            g_mcLastDone = now;
+            if (g_mcSeen != g_mcGeneration)
+            {
+                g_mcSeen = g_mcGeneration;
+                g_mcWrote = now;
+            }
+            if (now - g_mcRested > kMcSliceMs && now - g_mcWrote < kMcWriting &&
+                runtime->eeScheduler().setAlarm(kMcRestTicks, kMcCallDone, kMcRestMark, getRegU32(ctx, 28), 0u) > 0)
+            {
+                ++g_mcRests;
+                returnToCaller(ctx);
+                return;
+            }
+            g_mcDoneOriginal(rdram, ctx, runtime);
+        }
+
         void mcFreeClustSizeHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
             if (!ctx)
@@ -443,41 +487,102 @@ namespace p3fes_native_frame_cuts
         // The CRI servers bracket their work with a pair of Sofdec callbacks that swap the 16 KiB
         // scratchpad with a private copy (two 16 KiB SPR DMA transfers in, two out: 0x580CB0 and
         // 0x580D40) so the MPEG decoder finds its work area there. They run on every server round,
-        // movie or not: 3 % of the game thread in the field. The swap-in is skipped while no Sofdec
-        // task has ticked for two seconds; the swap-out then finds its state word (0x7B4530) at 0
-        // and does nothing by itself. A swap that is already in (state 1) is never skipped.
-        // P3FES_CUT_SFD_SPR=0 disables it.
+        // movie or not: 3 % of the game thread in the field. The calendar creates a permanent
+        // idle task (0x17FC28 -> 0x10BDA0). Its updates say nothing about decoder activity.
+        // Leave swap-out (0x585480) entirely to the guest. P3FES_CUT_SFD_SPR=0 disables the gate.
         constexpr uint32_t kSfdSwapIn = 0x00585468u;
         constexpr uint32_t kSfdSwapState = 0x007B4530u;
-        constexpr uint32_t kSfdUpdateTask = 0x0010A860u; // H_SfdPlay_UpdateTask
-        constexpr uint64_t kSfdIdleTicks = 120u;
+        constexpr uint32_t kSfdUpdateTask = 0x0010A860u;
         GuestFunction g_sfdSwapOriginal = nullptr;
         GuestFunction g_sfdTaskOriginal = nullptr;
-        uint64_t g_sfdLastTaskTick = 0u;
-        bool g_sfdTaskSeen = false;
-        uint64_t g_sfdSwapSkipped = 0u, g_sfdSwapRun = 0u;
+        bool g_sfdUpdating = false, g_sfdGuestMovies = false;
+        unsigned long long g_sfdSwapSkipped = 0, g_sfdSwapRun = 0;
+        unsigned long long g_sfdUnknown = 0, g_sfdIn = 0, g_sfdPlayer = 0, g_sfdDecoder = 0, g_sfdTransition = 0, g_sfdDisabled = 0;
 
         void sfdTaskHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
-            if (runtime)
+            // Only the entry has a task in a0. State 2 creates the player at 0x10AC54;
+            // states 3..5 use it at 0x10B1D4. Keep the swap through setup and teardown,
+            // including a yield before the player is published or after it is cleared.
+            const uint32_t ra = ctx ? getRegU32(ctx, 31) : 0u;
+            uint32_t phase = ~0u, work = 0u;
+            if (rdram && ctx && ctx->pc == kSfdUpdateTask)
             {
-                g_sfdLastTaskTick = runtime->memory().gs().vsyncTick.load(std::memory_order_relaxed);
-                g_sfdTaskSeen = true;
+                const uint32_t task = getRegU32(ctx, 4);
+                if (task && !(task & 3u) && task <= PS2_RAM_SIZE - 0x40u)
+                {
+                    work = r32(rdram, task + 0x3Cu);
+                    if (work && !(work & 3u) && work <= PS2_RAM_SIZE - 0x220u)
+                    {
+                        phase = r16(rdram, work + 0x1E4u);
+                        if (phase == 0u && (r32(rdram, work + 4u) || r32(rdram, work + 0x1F4u)))
+                            g_sfdUpdating = true;
+                    }
+                }
+                static uint64_t seen[16];
+                static unsigned used = 0;
+                const uint64_t key = (uint64_t(task) << 32) | phase;
+                if (used < 16 && std::find(seen, seen + used, key) == seen + used)
+                {
+                    seen[used++] = key;
+                    std::fprintf(stderr, "[p3fes-cuts] sfd-spr task=%08X state=%u swap=%u\n",
+                                 task, phase, r32(rdram, kSfdSwapState));
+                }
             }
+            g_sfdUpdating |= phase != 0u;
             g_sfdTaskOriginal(rdram, ctx, runtime);
+            // The pre-roll spans several updates. A standalone task returns -1 for
+            // destruction instead of going back to idle (0x10B7F0..800).
+            if (ctx && ctx->pc == ra && phase <= 11u)
+                g_sfdUpdating = getRegU32(ctx, 2) != ~0u && r16(rdram, work + 0x1E4u) != 0u;
+        }
+
+        bool sfdNeedsSwap(const uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            if (!rdram || !ctx || !runtime || ctx->pc != kSfdSwapIn)
+                ++g_sfdUnknown;
+            else if (r32(rdram, kSfdSwapState))
+                ++g_sfdIn;
+            else if (g_sfdGuestMovies)
+                ++g_sfdDisabled;
+            // 0x585E70 can call user code before visiting the pool.
+            else if (r32(rdram, 0x7B2F90u) || r32(rdram, 0x7B2F98u) ||
+                     (r32(rdram, 0x7B2F74u) != 1u && r32(rdram, 0x7B2FA0u)))
+                ++g_sfdUnknown;
+            else
+            {
+                // 0x57F740 returns 0x7B2F50. 0x57D634..660 scans eight 0x2AC-byte
+                // players at +0x6C. Creation marks +0 at 0x57D930, destruction clears
+                // it at 0x57DC6C. Count even a stopped player until it is destroyed.
+                for (uint32_t i = 0; i < 8; ++i)
+                {
+                    if (r32(rdram, 0x7B2FBCu + i * 0x2ACu))
+                    {
+                        ++g_sfdPlayer;
+                        return true;
+                    }
+                    // 0x599BA4..BE4 also visits the underlying decoder handles.
+                    // Treat any non-null slot as live, even before +0x48 is set.
+                    if (r32(rdram, 0x7B4774u + i * 4u))
+                    {
+                        ++g_sfdDecoder;
+                        return true;
+                    }
+                }
+                if (!g_sfdUpdating)
+                    return false;
+                ++g_sfdTransition;
+            }
+            return true;
         }
 
         void sfdSwapInHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
-            if (ctx && runtime && r32(rdram, kSfdSwapState) == 0u)
+            if (!sfdNeedsSwap(rdram, ctx, runtime))
             {
-                const uint64_t now = runtime->memory().gs().vsyncTick.load(std::memory_order_relaxed);
-                if (!g_sfdTaskSeen || now - g_sfdLastTaskTick > kSfdIdleTicks)
-                {
-                    ++g_sfdSwapSkipped;
-                    returnToCaller(ctx);
-                    return;
-                }
+                ++g_sfdSwapSkipped;
+                returnToCaller(ctx);
+                return;
             }
             ++g_sfdSwapRun;
             g_sfdSwapOriginal(rdram, ctx, runtime);
@@ -496,6 +601,7 @@ namespace p3fes_native_frame_cuts
         constexpr uint32_t kRsBlockStart = kRwGpAddress - 20304u, kRsBlockSize = 3404u;
         GuestFunction g_rsOriginal = nullptr;
         Mode g_rsMode = Mode::Off;
+        Mode g_rsFast = Mode::Off;
         uint64_t g_rsCalls[64] = {}, g_rsSame[64] = {}, g_rsSameChanged[64] = {}, g_rsDropped = 0u;
         uint32_t g_rsLast[64] = {};
         bool g_rsKnown[64] = {};
@@ -578,7 +684,8 @@ namespace p3fes_native_frame_cuts
                     return false;
                 textured = (r8(rdram, raster + 0x23u) & 0x0Fu) != 6u;
             }
-            if (textured != ((test & 1u) != 0u))
+            const bool flip = textured != ((test & 1u) != 0u);
+            if (flip && !p3fes_native_packets::cut())
                 return false; // the ATE bit flips: the guest function emits a GS packet for it
             if (raster != 0u)
             {
@@ -594,6 +701,11 @@ namespace p3fes_native_frame_cuts
             w32(rdram, kRsTexOpaque, textured ? 1u : 0u);
             flags = (aux || textured) ? (flags | 0x40ull) : (flags & ~0x40ull);
             std::memcpy(rdram + kRsFlagsWord, &flags, 8u);
+            if (flip)
+            {
+                test ^= 1u;
+                std::memcpy(rdram + kRsTestShadow, &test, 8u);
+            }
             return true;
         }
 
@@ -682,6 +794,20 @@ namespace p3fes_native_frame_cuts
                 }
                 return;
             }
+            // Common repeats need neither a cache write nor the texture/blend tests.
+            // Keep the profiled and custom texture/blend cases on the original gate.
+            const uint32_t state = getRegU32(ctx, 4);
+            if (g_rsFast == Mode::On && g_rsMode == Mode::On && state < 64u &&
+                state != 1u && state != 10u && state != 11u &&
+                ((g_rsDroppable >> state) & 1u) && g_rsKnown[state] && g_rsLast[state] == getRegU32(ctx, 5))
+            {
+                ++g_rsCalls[state];
+                ++g_rsSame[state];
+                ++g_rsDropped;
+                setReturnS32(ctx, 1);
+                returnToCaller(ctx);
+                return;
+            }
             renderStateBody(rdram, ctx, runtime);
         }
         void renderStateBody(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -715,6 +841,17 @@ namespace p3fes_native_frame_cuts
                 g_rsOriginal(rdram, ctx, runtime);
                 return;
             }
+            if (state != 1u && g_rsMode == Mode::On && p3fes_native_packets::cut())
+            {
+                int result = 0;
+                if (p3fes_native_packets::renderState(rdram, state, value, result))
+                {
+                    g_rsGatedNow = true;
+                    setReturnS32(ctx, result);
+                    returnToCaller(ctx);
+                    return;
+                }
+            }
             const bool exact = g_rsExact && p3fes_native_ui::g_cutsOn && (state == 10u || state == 11u) && rsBlendNoop(rdram, state, value);
             if (!same && !exact)
             {
@@ -723,7 +860,9 @@ namespace p3fes_native_frame_cuts
             }
             if (same)
                 ++g_rsSame[state];
-            if (g_rsMode == Mode::On && (exact || ((g_rsDroppable >> state) & 1u) != 0u))
+            const bool checkFast = g_rsFast == Mode::Verify && g_rsMode == Mode::On && same &&
+                                   state != 1u && state != 10u && state != 11u && ((g_rsDroppable >> state) & 1u);
+            if (!checkFast && g_rsMode == Mode::On && (exact || ((g_rsDroppable >> state) & 1u) != 0u))
             {
                 ++g_rsDropped;
                 if (exact)
@@ -733,7 +872,7 @@ namespace p3fes_native_frame_cuts
                 returnToCaller(ctx);
                 return;
             }
-            if (g_rsMode != Mode::Verify)
+            if (!checkFast && g_rsMode != Mode::Verify)
             {
                 g_rsOriginal(rdram, ctx, runtime);
                 return;
@@ -755,7 +894,7 @@ namespace p3fes_native_frame_cuts
                 const uint32_t first = kRwGpAddress - 17216u - kRsBlockStart, last = kRwGpAddress - 17120u - kRsBlockStart;
                 std::memcpy(before + first, rdram + kRsBlockStart + first, last - first);
             }
-            if (std::memcmp(before, rdram + kRsBlockStart, kRsBlockSize) == 0)
+            if ((!checkFast || GPR_U64(ctx, 2) == 1u) && std::memcmp(before, rdram + kRsBlockStart, kRsBlockSize) == 0)
                 return;
             if (exact)
                 ++g_rsExactChanged;
@@ -817,6 +956,144 @@ namespace p3fes_native_frame_cuts
             w32(rdram, kNeed, limit2 + need + cursor - base);
             return true;
         }
+        // RpSkyRenderStateSet (4D7F60). Fuse only the no-flush allocation.
+        // Preserve both GIF qwords: even with native drawing, dropping them
+        // would change when later callers flush and run DMA callbacks.
+        constexpr uint32_t kRpSet = 0x4D7F60u, kCursor = kRwGpAddress - 0x42FCu;
+        GuestFunction g_rpOriginal = nullptr;
+        Mode g_rpMode = Mode::Off;
+        uint64_t g_rpHit = 0, g_rpMiss = 0, g_rpOk = 0, g_rpBad = 0, g_rpUnwound = 0;
+
+        // 4D5B00 toggles the two 8 KiB scratchpad halves. Keep the guest
+        // address for cursor arithmetic, resolve only the actual stores.
+        inline uint8_t *rpPacket(uint8_t *ram, PS2Runtime *runtime, uint32_t cursor)
+        {
+            if (cursor & 15u) return nullptr;
+            if (cursor - PS2_SCRATCHPAD_BASE <= PS2_SCRATCHPAD_SIZE - 32u)
+            {
+                auto *spr = runtime->memory().getScratchpad();
+                return spr ? spr + (cursor - PS2_SCRATCHPAD_BASE) : nullptr;
+            }
+            const uint32_t offset = cursor & ~0x20000000u;
+            return offset <= PS2_RAM_SIZE - 32u ? ram + offset : nullptr;
+        }
+
+        bool rpNative(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            const uint64_t state = GPR_U64(ctx, 4), arg = GPR_U64(ctx, 5);
+            const uint32_t v = static_cast<uint32_t>(arg);
+            int result = 0;
+            if (state >= 1 && state <= 3)
+            {
+                if (state == 1 && !r32(ram, kRwGpAddress - 0x4228))
+                    return false;
+                const bool cut = g_rpMode == Mode::On && p3fes_native_packets::cut();
+                const uint32_t cursor = r32(ram, kCursor);
+                uint8_t *dest = cut ? nullptr : rpPacket(ram, runtime, cursor);
+                if (!cut && (g_packetMode != Mode::On || !dest ||
+                             !packetRoomNative(ram, 0x80000000u, 2)))
+                    return false;
+                g_packetNative += !cut;
+                uint64_t packet[4] = {0x1000000000008001ull, 14, 0, 0};
+                if (state == 2)
+                {
+                    packet[2] = (v & 255u) | (uint64_t(v & 0xff000000u) << 8);
+                    packet[3] = 0x42;
+                    std::memcpy(ram + kRsAlphaShadow, packet + 2, 8);
+                }
+                else if (state == 3)
+                {
+                    constexpr uint32_t test = kRwGpAddress - 0x42B0;
+                    std::memcpy(packet + 2, ram + test, 8);
+                    packet[2] = (packet[2] & ~0xffffull) | (v & 0xffffu);
+                    packet[3] = 0x47;
+                    w16(ram, test, static_cast<uint16_t>(v));
+                }
+                else
+                {
+                    const bool special = arg == 0x55555555u;
+                    w32(ram, kRwGpAddress - 0x4240, special ? v : unsigned(arg != 0));
+                    packet[2] = !arg ? 0 : special ? 0x1212303012123030ull : 0x6071243571603524ull;
+                    packet[3] = 0x44;
+                }
+                if (dest)
+                {
+                    std::memcpy(dest, packet, sizeof(packet));
+                    w32(ram, kCursor, cursor + 32);
+                }
+                result = 1;
+            }
+            else if (state == 4 || state == 5)
+            {
+                if ((v & 3) || v >= PS2_RAM_SIZE)
+                    return false;
+                if (state == 4)
+                {
+                    w32(ram, kRwGpAddress - 0x41DC, 0);
+                    w32(ram, kRwGpAddress - 0x41E0, r32(ram, v));
+                    result = 1;
+                }
+                else if (const uint32_t n = r32(ram, v); n >= 1 && n <= 7)
+                {
+                    w32(ram, kRwGpAddress - 0x4F20, n);
+                    result = 1;
+                }
+            }
+            setReturnS32(ctx, result);
+            returnToCaller(ctx);
+            return true;
+        }
+
+        void rpHook(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            if (ctx->pc == kRpSet && getRegU32(ctx, 28) == kRwGpAddress && p3fes_native_ui::g_cutsOn)
+            {
+                if (g_rpMode == Mode::Verify)
+                {
+                    // Replay on the original inputs and leave the guest result live.
+                    const uint32_t cursor = r32(ram, kCursor);
+                    auto *dest = GPR_U64(ctx, 4) >= 1 && GPR_U64(ctx, 4) <= 3 ? rpPacket(ram, runtime, cursor) : nullptr;
+                    static uint8_t before[kRsBlockSize], expected[kRsBlockSize];
+                    uint8_t packet[32], expectedPacket[32], cache[kRenderStateCacheBytes];
+                    saveRenderStateCache(cache);
+                    std::memcpy(before, ram + kRsBlockStart, sizeof(before));
+                    if (dest) std::memcpy(packet, dest, 32);
+                    R5900Context trial = *ctx;
+                    if (rpNative(ram, &trial, runtime))
+                    {
+                        std::memcpy(expected, ram + kRsBlockStart, sizeof(expected));
+                        if (dest)
+                        {
+                            --g_packetNative;
+                            std::memcpy(expectedPacket, dest, 32);
+                            std::memcpy(dest, packet, 32);
+                        }
+                        std::memcpy(ram + kRsBlockStart, before, sizeof(before));
+                        restoreRenderStateCache(cache);
+                        const uint32_t state = getRegU32(ctx, 4), value = getRegU32(ctx, 5);
+                        g_rpOriginal(ram, ctx, runtime);
+                        if (ctx->pc != trial.pc) ++g_rpUnwound;
+                        else if (GPR_U64(ctx, 2) != GPR_U64((&trial), 2) ||
+                                 std::memcmp(expected, ram + kRsBlockStart, sizeof(expected)) ||
+                                 (dest && std::memcmp(expectedPacket, dest, 32)))
+                        {
+                            if (++g_rpBad <= 10)
+                                std::fprintf(stderr, "[p3fes-cuts] Rp mismatch state=%u value=%08X\n", state, value);
+                        }
+                        else ++g_rpOk;
+                        return;
+                    }
+                }
+                else if (rpNative(ram, ctx, runtime))
+                {
+                    ++g_rpHit;
+                    return;
+                }
+            }
+            ++g_rpMiss;
+            g_rpOriginal(ram, ctx, runtime);
+        }
+
         void packetRoomHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
             if (ctx->pc != kPacketRoom || !p3fes_native_ui::g_cutsOn)
@@ -955,6 +1232,9 @@ namespace p3fes_native_frame_cuts
                 }
                 if (state == 1u && g_rsTexMode == TexMode::On)
                     ++g_rsTexLeft;
+                if (int result = 0; state != 1u && !probe && p3fes_native_packets::cut() &&
+                                    p3fes_native_packets::renderState(rdram, state, value, result))
+                    return;
                 const bool exact = g_rsExact && p3fes_native_ui::g_cutsOn && (state == 10u || state == 11u) && rsBlendNoop(rdram, state, value);
                 if (same || exact)
                 {
@@ -1423,6 +1703,68 @@ namespace p3fes_native_frame_cuts
                 ++g_counters.adxVerifyOk;
         }
 
+        // Runs the original server for a tick that an ADXT object keeps busy. Once the same object has stayed in the same
+        // state for 600 ticks, some ticks are compared before and after: it shows whether a stuck handle (state 2, PREP)
+        // still does anything. Only reads guest memory; needs the diagnostics switch.
+        void adxRunStuckProbe(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            static uint32_t lastBusy = 0u, run = 0u, episodes = 0u;
+            run = g_lastBusyAdxt == lastBusy ? run + 1u : 0u;
+            lastBusy = g_lastBusyAdxt;
+            const uint32_t object = lastBusy >> 24u, state = (lastBusy >> 16u) & 0xFFu;
+            if (!g_diag || state == 3u || run < 600u || run > 3000u || run % 240u != 0u || episodes >= 8u)
+            {
+                g_adxOriginal(rdram, ctx, runtime);
+                return;
+            }
+            const uint32_t o = kAdxtBase + kAdxtStride * object;
+            if (run == 600u)
+            {
+                const auto dump = [&](const char *name, uint32_t address, uint32_t size) {
+                    std::fprintf(stderr, "[p3fes-stuck] %s @%08X:", name, address);
+                    for (uint32_t k = 0u; address && k < size; k += 4u)
+                        std::fprintf(stderr, " %08X", r32(rdram, address + k));
+                    std::fprintf(stderr, "\n");
+                };
+                std::fprintf(stderr, "[p3fes-stuck] adxt object %u stays in state %u\n", object, state);
+                dump("ADXT", o, kAdxtStride);
+                dump("SJD", r32(rdram, o + 4u), kSjdStride);
+                dump("STM", r32(rdram, o + 8u), 0x60u);
+                dump("RNA", r32(rdram, o + 0xCu), kRnaStride);
+                for (uint32_t i = 0u; i < 16u; ++i)
+                    if (r8(rdram, kDtxBase + kDtxStride * i) == 1u)
+                        dump("DTX", kDtxBase + kDtxStride * i, kDtxStride);
+            }
+            static std::vector<uint8_t> before, after;
+            const uint32_t entryRa = getRegU32(ctx, 31);
+            adxSnapshot(rdram, before);
+            g_adxOriginal(rdram, ctx, runtime);
+            if (ctx->pc != entryRa)
+            {
+                std::fprintf(stderr, "[p3fes-stuck] run=%u tick yielded at %08X, not compared\n", run, ctx->pc);
+                return;
+            }
+            adxSnapshot(rdram, after);
+            uint32_t changed = 0u;
+            size_t offset = 0u;
+            for (const AdxRange &range : kAdxRanges)
+            {
+                for (uint32_t i = 0u; i + 4u <= range.size; i += 4u)
+                {
+                    uint32_t b, a;
+                    std::memcpy(&b, before.data() + offset + i, 4u);
+                    std::memcpy(&a, after.data() + offset + i, 4u);
+                    if (a != b && ++changed <= 12u)
+                        std::fprintf(stderr, "[p3fes-stuck] run=%u %08X: %08X -> %08X%s\n", run, range.base + i, b, a,
+                                     adxVerifyIgnored(range.base + i) ? " (counter)" : "");
+                }
+                offset += range.size;
+            }
+            std::fprintf(stderr, "[p3fes-stuck] run=%u changed words=%u\n", run, changed);
+            if (run == 3000u)
+                ++episodes;
+        }
+
         void adxServerHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
             if (!ctx)
@@ -1626,6 +1968,11 @@ namespace p3fes_native_frame_cuts
             case AdxBusy::Dtr: ++g_counters.adxMissDtr; break;
             case AdxBusy::Sjd: ++g_counters.adxMissSjd; break;
             default: ++g_counters.adxMissDtx; break;
+            }
+            if (busy == AdxBusy::Adxt)
+            {
+                adxRunStuckProbe(rdram, ctx, runtime);
+                return;
             }
             g_adxOriginal(rdram, ctx, runtime);
         }
@@ -2785,6 +3132,7 @@ namespace p3fes_native_frame_cuts
                 g_rsTexMode = tex[0] == '0' && !tex[1] ? TexMode::Off : (std::strcmp(tex, "verify") == 0 ? TexMode::Verify : TexMode::On);
             if (const char *every = std::getenv("P3FES_CUT_RS_TEX_EVERY"); every && *every)
                 g_rsTexEvery = std::max(1, std::atoi(every));
+            g_rsFast = readMode("P3FES_CUT_RS_FAST", true);
             const char *list = std::getenv("P3FES_CUT_RS_STATES");
             if (!list)
                 list = "2,6,7,8,9,12,14,15,16,20";
@@ -2807,7 +3155,8 @@ namespace p3fes_native_frame_cuts
         }
         if (const char *value = std::getenv("P3FES_CUT_SFD_SPR"); !value || *value != '0')
         {
-            // The task hook first: without it the swap hook would never see a movie start.
+            const char *movies = std::getenv("P3FES_NATIVE_MOVIES");
+            g_sfdGuestMovies = movies && *movies == '0';
             const bool installed = installOne(runtime, kSfdUpdateTask, &sfdTaskHook, g_sfdTaskOriginal) &&
                                    installOne(runtime, kSfdSwapIn, &sfdSwapInHook, g_sfdSwapOriginal);
             std::fprintf(stderr, "[p3fes-native] Sofdec scratchpad swap gate hook=%u\n", installed ? 1u : 0u);
@@ -2821,6 +3170,13 @@ namespace p3fes_native_frame_cuts
             installed = installed && installOne(runtime, kMcFreeClustReturn, &mcReturnHook, g_mcReturnOriginal) &&
                         installOne(runtime, kMcFreeClustSize, &mcFreeClustSizeHook, g_mcFreeOriginal);
             std::fprintf(stderr, "[p3fes-native] memory-card free-space memo hook=%u\n", installed ? 1u : 0u);
+            any |= installed;
+        }
+
+        if (const char *value = std::getenv("P3FES_CUT_MCYIELD"); !value || *value != '0')
+        {
+            const bool installed = installOne(runtime, kMcCallDone, &mcCallDoneHook, g_mcDoneOriginal);
+            std::fprintf(stderr, "[p3fes-native] memory-card thread yield hook=%u\n", installed ? 1u : 0u);
             any |= installed;
         }
 
@@ -2903,6 +3259,9 @@ namespace p3fes_native_frame_cuts
                 any |= ok;
             }
         }
+        g_rpMode = readMode("P3FES_CUT_RP", true);
+        if (g_rpMode != Mode::Off)
+            any |= installOne(runtime, kRpSet, &rpHook, g_rpOriginal);
         // the sprite/panel drawer (needs the render-state hook above and the Im2D hook of p3fes_renderware.cpp)
         any |= p3fes_native_ui::installMaestro(runtime);
         if (p3fes_native_ui::profInit())
@@ -2924,10 +3283,71 @@ namespace p3fes_native_frame_cuts
         std::memcpy(g_rsKnown, static_cast<const uint8_t *>(buffer) + sizeof(g_rsLast), sizeof(g_rsKnown));
     }
 
+    bool setStateNow(uint8_t *ram, uint32_t state, uint32_t value)
+    {
+        if (g_rsMode != Mode::On || p3fes_native_ui::g_prof.mode != 0 || state >= 64u || state == 1u || !p3fes_native_packets::cut())
+            return false;
+        if (g_rsKnown[state] && g_rsLast[state] == value && ((g_rsDroppable >> state) & 1u))
+        {
+            ++g_rsCalls[state];
+            ++g_rsSame[state];
+            ++g_rsDropped;
+            return true;
+        }
+        int result = 0;
+        if (!p3fes_native_packets::renderState(ram, state, value, result))
+            return false;
+        ++g_rsCalls[state];
+        g_rsKnown[state] = true;
+        g_rsLast[state] = value;
+        return true;
+    }
+
+    bool setSkyStateNow(uint8_t *ram, uint32_t state, uint32_t value)
+    {
+        if (g_rpMode != Mode::On || !p3fes_native_ui::g_cutsOn || (state != 2u && state != 3u) || !p3fes_native_packets::cut())
+            return false;
+        if (state == 2u)
+        {
+            const uint64_t alpha = (value & 255u) | (uint64_t(value & 0xFF000000u) << 8);
+            std::memcpy(ram + kRsAlphaShadow, &alpha, 8);
+        }
+        else
+            w16(ram, kRsTestShadow, static_cast<uint16_t>(value));
+        ++g_rpHit;
+        return true;
+    }
+
+    bool statesNow()
+    {
+        return g_rsMode == Mode::On && g_rpMode == Mode::On && g_rsTexMode == TexMode::On && p3fes_native_ui::g_cutsOn &&
+               p3fes_native_ui::g_prof.mode == 0 && p3fes_native_packets::cut();
+    }
+
+    bool setTextureNow(uint8_t *ram, uint32_t raster)
+    {
+        if (!statesNow() || !(rsTextureNative(ram, raster) || p3fes_native_haze::bindGsRaster(ram, raster)))
+            return false;
+        ++g_rsCalls[1];
+        ++g_rsTexNative;
+        g_rsKnown[1] = true;
+        g_rsLast[1] = raster;
+        return true;
+    }
+
+    void setStateMode(int mode)
+    {
+        g_rpMode = g_rsFast = mode == 0 ? Mode::Off : mode == 2 ? Mode::Verify : Mode::On;
+    }
+
     void logCounters()
     {
         p3fes_native_dialogue::logCounters();
         p3fes_native_ui::logMaestroCounters();
+        if (g_rpOriginal)
+            std::fprintf(stderr, "[p3fes-cuts] Rp native=%llu guest=%llu verify ok=%llu bad=%llu unwound=%llu\n",
+                         (unsigned long long)g_rpHit, (unsigned long long)g_rpMiss, (unsigned long long)g_rpOk,
+                         (unsigned long long)g_rpBad, (unsigned long long)g_rpUnwound);
         const Counters &c = g_counters;
         if (g_rsOriginal)
         {
@@ -2949,9 +3369,9 @@ namespace p3fes_native_frame_cuts
                          static_cast<unsigned long long>(g_rsTexVerifyUnwound));
             for (unsigned i = 0; i < 64u; ++i) g_rsCalls[i] = g_rsSame[i] = g_rsSameChanged[i] = 0u;
         }
-        std::fprintf(stderr, "[p3fes-cuts] sfd-spr skipped=%llu run=%llu | mc-free hits=%llu counts=%llu\n",
-                     static_cast<unsigned long long>(g_sfdSwapSkipped), static_cast<unsigned long long>(g_sfdSwapRun),
-                     static_cast<unsigned long long>(g_mcFreeHits), static_cast<unsigned long long>(g_mcFreeCounts));
+        std::fprintf(stderr, "[p3fes-cuts] sfd-spr skipped=%llu run=%llu in=%llu player=%llu decoder=%llu transition=%llu movies-off=%llu unknown=%llu | mc-free hits=%llu counts=%llu | mc-rests=%llu\n",
+                     g_sfdSwapSkipped, g_sfdSwapRun, g_sfdIn, g_sfdPlayer, g_sfdDecoder, g_sfdTransition, g_sfdDisabled, g_sfdUnknown,
+                     static_cast<unsigned long long>(g_mcFreeHits), static_cast<unsigned long long>(g_mcFreeCounts), static_cast<unsigned long long>(g_mcRests));
         {
             const CriCounters &k = g_cri;
             std::fprintf(stderr, "[p3fes-cuts] cri-thread7 (0x540ED8) hit=%llu miss=%llu verify ok=%llu bad=%llu\n",

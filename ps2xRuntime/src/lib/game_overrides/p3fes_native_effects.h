@@ -3,12 +3,13 @@
 #include <cstdint>
 
 class PS2Runtime;
+struct R5900Context;
 
 // Native versions of hot guest functions of the effect system (see p3fes_native_effects.cpp for what each one does and
 // why the result is the same as the recompiled code):
 //   0x32AF30  mdlEffect_0032af30   particle emitter update (effect kind 0): inlines 0x357E30, 0x32A770, 0x32A120, 0x32A540,
 //                                  0x32A890, 0x329D60 and the effect random generator
-//   0x3275D0  mdlEffect_003275d0   draw variant 1 without local space (particles -> the sky pipeline's vertex streams):
+//   0x3275D0  mdlEffect_003275d0   draw variants 1, 2 (single track/raster) and 4 in local or world space:
 //                                  inlines 0x477050, 0x474640, 0x4747F0, 0x323860 / 0x321140
 //   0x4C31B0  RwMatrixRotate       combine op 0 (replace)
 //   0x4CB7F0  RwFrameTransform     combine op 0
@@ -30,7 +31,7 @@ class PS2Runtime;
 //                          log         hooks pass through to the original and time it (P3FES_EFFECTS_TIME)
 //   P3FES_EFFECTS_FUZZ=n   with verify: n synthetic calls per verified call (random emitters: kinds 0/1, trails, bursts,
 //                          durations, curve kinds, special floats; random matrices and clumps for the helpers)
-//   P3FES_EFFECTS_FUNCS=a,b  subset: af30, draw, rotate, frame, forall, scale, translate (default: all of them)
+//   P3FES_EFFECTS_FUNCS=a,b  subset: af30, draw, rotate, frame, forall, scale, translate, clumps (default: all of them)
 //   P3FES_EFFECTS_CACHE=0  no memoization of the colour/alpha/size curves and of the 0x357E30 rotation
 //   P3FES_EFFECTS_TIME=1   time the emitter hook (ns; log line every 5 s with P3FES_RESOURCE_DIAG=1)
 //                      =3  game-thread instructions from the PMU (Vita, PS2X_VITA_PMU=1) per call of each hook: run it with
@@ -44,5 +45,9 @@ class PS2Runtime;
 namespace p3fes_native_effects
 {
     bool install(PS2Runtime &runtime);
+    // How an atomic with RenderWare's own render function is drawn (p3fes_renderware.cpp); `hook` is what the function table
+    // holds for it. Without it the guest's RpClumpRender is called. draw(rdram, 0, ...) only asks whether it may be used now.
+    using AtomicDrawer = bool (*)(uint8_t *rdram, uint32_t atomic, R5900Context *ctx, PS2Runtime *runtime);
+    void setAtomicDrawer(void (*hook)(uint8_t *, R5900Context *, PS2Runtime *), AtomicDrawer draw);
     void logCounters();
 }

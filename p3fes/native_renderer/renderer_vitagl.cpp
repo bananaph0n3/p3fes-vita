@@ -9,6 +9,8 @@
 #include "mesh_regen.h"
 #include "gpu_skin_batches.h"
 #include "screen_batch.h"
+#include "swizzle.h"
+#include "overlay.h"
 #if defined(PS2X_P3FES_FRAME_TRACE)
 #include "../../ps2xRuntime/src/lib/game_overrides/p3fes_frame_trace.h"
 #endif
@@ -36,12 +38,17 @@
 #include <string_view>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 // The Celosia-derived Vita host shim serializes all vitaGL access through
 // this recursive lock; mesh/texture uploads can happen outside BeginDrawing.
 std::recursive_mutex &ps2xVitaGlMutex();
+
+extern std::atomic<bool> g_ps2Measuring; // ps2_runtime.cpp
+extern std::atomic<bool> g_ps2SolidParts, g_ps2SwizzleTextures, g_ps2GpuMeshes, g_ps2MeshPhases; // p3fes_debug_warp.cpp
+extern std::atomic<int> g_ps2MeshGlCache; // p3fes_debug_warp.cpp: -1 as P3FES_MESH_GLCACHE says
 
 namespace p3fes::native_renderer
 {
@@ -66,6 +73,7 @@ struct GpuSkinPart
     GLuint indexBuffer = 0;
     GLsizei indexCount = 0;
     std::vector<std::uint8_t> paletteBones;
+    const void *vertexPlace = nullptr, *indexPlace = nullptr; // where the GPU reads the buffers, once drawn in batches
 };
 
 bool resourceDiagEnabled()
@@ -74,7 +82,7 @@ bool resourceDiagEnabled()
         const char *value = std::getenv("P3FES_RESOURCE_DIAG");
         return value && *value == '1';
     }();
-    return enabled;
+    return enabled && g_ps2Measuring.load(std::memory_order_relaxed);
 }
 
 // P3FES_MESH_FAST=0: scalar reference regeneration (skinning.h / lighting.h) instead of the NEON kernel.
@@ -167,13 +175,24 @@ std::size_t meshMergeMaxVerts()
     return limit;
 }
 
-bool meshPhasesEnabled()
+// P3FES_MESH_COPIES=0: every copy of a small mesh is a draw of its own, as before. See VitaGlRenderer::addCopy.
+constexpr std::size_t kCopyMaxVerts = 128u;
+bool meshCopiesEnabled()
+{
+    static const bool enabled = [] {
+        const char *value = std::getenv("P3FES_MESH_COPIES");
+        return !(value && *value == '0') && meshFastRegenEnabled();
+    }();
+    return enabled;
+}
+
+bool meshPhasesEnabled() // also: live request `phases`
 {
     static const bool enabled = [] {
         const char *value = std::getenv("P3FES_MESH_PHASES");
         return value && *value == '1';
     }();
-    return enabled;
+    return enabled || g_ps2MeshPhases.load(std::memory_order_relaxed);
 }
 
 // ScreenVertex already has the client-array layout required by vitaGL.
@@ -203,6 +222,30 @@ FitViewport fitViewport(float sourceWidth, float sourceHeight)
     return {(hostWidth - width) / 2, (hostHeight - height) / 2, width, height};
 }
 
+FitViewport ps2Viewport()
+{
+    // NTSC 640x448 is a storage raster with non-square pixels. The unpatched
+    // guest camera expects a 4:3 display. vitaGL halves the viewport width
+    // with an integer shift, but glScissor keeps the full width, so use the
+    // closest even width (726 at 544 high) for both geometry and clears.
+    const int hostWidth = std::max(GetScreenWidth(), 1);
+    const int hostHeight = std::max(GetScreenHeight(), 1);
+    constexpr float aspect = 4.0f / 3.0f;
+    const auto nearestEven = [](float pixels) { return 2 * static_cast<int>(std::lround(pixels / 2)); };
+    const int width = std::min(hostWidth, nearestEven(hostHeight * aspect));
+    const int height = std::min(hostHeight, nearestEven(hostWidth / aspect));
+    return {(hostWidth - width) / 2, (hostHeight - height) / 2, width, height};
+}
+
+struct GpuRigidVertex
+{
+    float position[3];
+    float uv[2];
+    std::uint8_t color[4];
+    std::int16_t normal[4];
+    float uv1[2]; // of a second texture
+};
+
 struct DrawPart
 {
     GLuint vertexBuffer = 0;
@@ -220,21 +263,60 @@ struct DrawPart
     // The baked colours depend on the model matrix, so a single buffer per part was re-baked
     // for every copy, every frame. Other copies' buffers are parked here with their keys;
     // vertexBuffer / staticVertexCache above are the slot in use.
+    //
+    // A second texture layer (dual or environment pass) has its own copy of the vertices, with its own coordinates.
+    // Writing those over the first layer's meant baking and uploading both again for every draw.
+    struct LayerCopy
+    {
+        GLuint vertexBuffer = 0;
+        std::uint64_t bake = 0; // the bake of the first layer it was made from, 0: none
+        MeshDrawState::UvTransform uvTransform{};                      // dual pass
+        Matrix4 model{};                                               // environment pass, from here on
+        std::array<float, 3> frameRight{}, frameUp{};
+        float coefficient = 0.0f;
+        bool frameBufferAlpha = false;
+    };
+    struct Layers
+    {
+        std::uint64_t bake = 0; // number of the bake in vertexBuffer
+        LayerCopy dual, env;
+    };
     struct Instance
     {
         GLuint vertexBuffer = 0;
         detail::StaticVertexCacheKey key;
         std::uint32_t usedFrame = 0;
+        Layers layers;
     };
+    Layers layers;
+    std::uint64_t cpuBake = 0; // the bake gpuVertices holds
     std::vector<Instance> instances;
     std::uint32_t slotUsedFrame = 0;
-    std::vector<std::uint16_t> cpuIndices; // small unskinned parts only: triangle list, for the merged draw (P3FES_MESH_MERGE)
+    // Lit rigid parts that move or change their light: the places and coordinates stay in vertexBuffer, the colours have a buffer
+    // of their own, one for each copy drawn in a picture (drawColors).
+    struct Colors
+    {
+        GLuint buffer = 0;
+        detail::StaticVertexCacheKey key;
+        std::uint32_t usedFrame = 0;
+    };
+    std::vector<Colors> colors;
+    std::vector<detail::LitVertex> lit; // made with the first of them
+    // The vertices of a rigid part with their directions, for the GPU (recordRigid), made at its first draw.
+    GLuint gpuBuffer = 0;
+    const void *gpuPlace = nullptr, *gpuIndexPlace = nullptr; // where the GPU reads this buffer and indexBuffer
+    std::uint32_t draws = 0; // so far, up to 2
+    bool gpuTried = false, gpuUsable = false, gpuSecondUv = false;
+    std::vector<std::uint16_t> cpuIndices; // small unskinned parts only: triangle list, for the merged draws
+    GLuint copyIndexBuffer = 0;            // the same list for `copyCapacity` copies one after the other (addCopy)
+    std::uint32_t copyCapacity = 0;
     std::vector<std::uint8_t> usedBones; // skinned: bones with a usable weight in this part
     detail::SkinLayout skinLayout;       // skinned: rigid runs per bone, then blended vertices (mesh_regen.h)
     bool lighting = false;
     bool hasPrelight = false;
     bool hasNormals = false;
     bool skinned = false;
+    bool solidVertices = false; // alpha 255 everywhere
 };
 
 struct SkinProgram
@@ -532,6 +614,23 @@ float4 main(float2 vTex : TEXCOORD0, float4 vColor : COLOR, float4 coords : WPOS
 }
 )";
 
+// The same for a solid part (see solidPart): a shader that can discard costs the GPU its early depth test.
+const char *kGpuSkinSolidFragmentCg = R"(
+float4 main(float2 vTex : TEXCOORD0, float4 vColor : COLOR, float4 coords : WPOS,
+            uniform sampler2D uTexture, uniform int uFogEnabled, uniform float2 uFogRange, uniform float4 uFogColor) : COLOR
+{
+    float4 color = vColor * tex2D(uTexture, vTex);
+    if (uFogEnabled != 0)
+    {
+        float range = uFogRange.y - uFogRange.x;
+        float fogDistance = coords.z / coords.w;
+        float amount = abs(range) > 1.0e-8 ? saturate((uFogRange.y - fogDistance) / range) : 0.0;
+        color.rgb = lerp(uFogColor.rgb, color.rgb, amount);
+    }
+    return color;
+}
+)";
+
 // P3FES_GPU_SKIN_DBG=2 unrolls the four influences with constant component selectors instead of indexing the
 // attribute vectors with the loop counter (bisecting the garbled GPU skinning).
 std::string gpuSkinVertexSource()
@@ -602,11 +701,11 @@ GLuint compileCg(GLenum type, const char *source)
     return shader;
 }
 
-bool initializeSkinProgram(SkinProgram &skin)
+bool initializeSkinProgram(SkinProgram &skin, bool solid = false)
 {
     const std::string vertexSource = gpuSkinVertexSource();
     const GLuint vertex = compileCg(GL_CG_VERTEX_SHADER_EXT, vertexSource.c_str());
-    const GLuint fragment = compileCg(GL_CG_FRAGMENT_SHADER_EXT, kGpuSkinFragmentCg);
+    const GLuint fragment = compileCg(GL_CG_FRAGMENT_SHADER_EXT, solid ? kGpuSkinSolidFragmentCg : kGpuSkinFragmentCg);
     if (!vertex || !fragment)
     {
         if (vertex) glDeleteShader(vertex);
@@ -665,8 +764,9 @@ bool initializeSkinProgram(SkinProgram &skin)
                               skin.materialColor, skin.materialTerms, skin.ambient,
                               skin.directionalCount, skin.directionalDirections, skin.directionalColors,
                               skin.localCount, skin.localPositions, skin.localDirections, skin.localCones,
-                              skin.localColors, skin.sampler, skin.useTexture, skin.alphaEnabled,
-                              skin.alphaFunction, skin.alphaReference, skin.fogEnabled, skin.fogRange, skin.fogColor};
+                              skin.localColors, skin.sampler, skin.fogEnabled, skin.fogRange, skin.fogColor,
+                              solid ? 0 : skin.useTexture, solid ? 0 : skin.alphaEnabled,
+                              solid ? 0 : skin.alphaFunction, solid ? 0 : skin.alphaReference};
     for (GLint location : required)
         if (location < 0)
         {
@@ -676,6 +776,149 @@ bool initializeSkinProgram(SkinProgram &skin)
             return false;
         }
     return true;
+}
+
+// Lit parts whole on the GPU: rigid ones, bent ones, and the reflection drawn over them. All numbers of a draw go over in one
+// call (uDraw), for the calls cost more than the numbers. The lights come in the part's own directions, so a rigid part
+// needs no matrix but the one of the picture. One light source text for all, so that a reflection lies exactly on its part.
+//   0-3 rows of the whole transform, 4 material colour, then
+//   colours:    5, 6 texture transform, 7 ambient light (w: 1 with colours of the vertices), 8-11 directions, 12-15 colours
+//   reflection: 5 right (w: strength), 6 up (w: 1 when the alpha of the part counts), 7 y: 0
+//   plain:      5, 6 texture transform, 7: 0. No light: the colours of the vertices
+// Bent: 16-87 three rows for each of up to 24 bones.
+// Not plain: the w of 8-10 and 12-14 are what the model does to the length of a normal (a part can be stretched one way).
+std::string gpuMeshVertexSource(bool bent, bool reflection, bool plain = false)
+{
+    std::string source = "void main(float3 aPos, float2 aTex, float4 aColor, float4 aNormal,\n";
+    if (bent)
+        source += "          float4 aBones, float4 aWeights,\n";
+    source += std::string("          uniform float4 uDraw[") + (plain ? "8" : bent ? "88" : "16") + R"(],
+          float4 out vPosition : POSITION, float2 out vTex : TEXCOORD0, float4 out vColor : COLOR)
+{
+    float4 p = float4(aPos, 1.0);
+    float3 n = aNormal.xyz;
+)";
+    if (bent)
+        source += R"(    float4 q = float4(n, 0.0);
+    float3 place = float3(0.0, 0.0, 0.0), direction = float3(0.0, 0.0, 0.0);
+    float weights = 0.0;
+    for (int i = 0; i < 4; ++i)
+    {
+        int bone = (int)aBones[i] * 3 + 16;
+        float w = aWeights[i];
+        place += float3(dot(uDraw[bone], p), dot(uDraw[bone + 1], p), dot(uDraw[bone + 2], p)) * w;
+        direction += float3(dot(uDraw[bone], q), dot(uDraw[bone + 1], q), dot(uDraw[bone + 2], q)) * w;
+        weights += w;
+    }
+    p = float4(place / weights, 1.0);
+    n = direction * rsqrt(max(dot(direction, direction), 1.0e-16));
+)";
+    source += "    vPosition = float4(dot(uDraw[0], p), dot(uDraw[1], p), dot(uDraw[2], p), dot(uDraw[3], p));\n";
+    if (!plain)
+        source += R"(    n *= rsqrt(max(dot(float3(uDraw[8].w, uDraw[9].w, uDraw[10].w), n * n) + dot(float3(uDraw[12].w, uDraw[13].w, uDraw[14].w), n.xxy * n.yzz), 1.0e-16));
+)";
+    if (reflection)
+        source += R"(    vTex = float2(0.5 * dot(uDraw[5].xyz, n) + 0.5, 0.5 - 0.5 * dot(uDraw[6].xyz, n)) + aTex * uDraw[7].y;
+    float level = uDraw[5].w * (uDraw[6].w > 0.5 ? aColor.a * uDraw[4].a : 1.0);
+    vColor = float4(level, level, level, 1.0);
+}
+)";
+    else if (plain)
+        source += R"(    vTex = float2(dot(uDraw[5].xy, aTex) + uDraw[5].z, dot(uDraw[6].xy, aTex) + uDraw[6].z) + n.xy * uDraw[7].x;
+    vColor = aColor * uDraw[4];
+}
+)";
+    else
+        source += R"(    vTex = float2(dot(uDraw[5].xy, aTex) + uDraw[5].z, dot(uDraw[6].xy, aTex) + uDraw[6].z);
+    float3 light = aColor.rgb * uDraw[7].w + uDraw[7].rgb;
+    light += max(0.0, dot(uDraw[8].xyz, n)) * uDraw[12].rgb;
+    light += max(0.0, dot(uDraw[9].xyz, n)) * uDraw[13].rgb;
+    light += max(0.0, dot(uDraw[10].xyz, n)) * uDraw[14].rgb;
+    light += max(0.0, dot(uDraw[11].xyz, n)) * uDraw[15].rgb;
+    vColor = float4(saturate(light) * uDraw[4].rgb, aColor.a * uDraw[4].a);
+}
+)";
+    return source;
+}
+// test: 0 none, 1 alpha >= uTest, 2 alpha > uTest, 3 alpha < uTest, 4 alpha <= uTest
+std::string gpuMeshFragmentSource(int test, bool fog)
+{
+    const char *type = test ? "float4" : "half4";
+    std::string source = std::string("half4 main(float2 vTex : TEXCOORD0, ") + type + " vColor : COLOR, uniform sampler2D uTexture";
+    if (fog)
+        source += ", float4 coords : WPOS, uniform float4 uFog[2]";
+    if (test)
+        source += ", uniform float uTest";
+    source += std::string(") : COLOR\n{\n    ") + type + " color = vColor * tex2D<" + type + ">(uTexture, vTex);\n";
+    if (test)
+    {
+        const char *const fails[] = {"", "<", "<=", ">=", ">"};
+        source += std::string("    if (color.a ") + fails[test] + " uTest) discard;\n";
+    }
+    if (fog)
+        source += "    float amount = saturate((uFog[1].x - coords.z / coords.w) * uFog[1].y);\n    color.rgb = lerp(uFog[0].rgb, color.rgb, amount);\n";
+    return source + "    return color;\n}\n";
+}
+struct GpuMeshProgram
+{
+    GLuint program = 0;
+    GLint draw = -1, fog = -1, test = -1;
+    bool tried = false;
+};
+
+// Two-step sprites in one (see offerVeil)
+const char *kVeilVertexCg = R"(
+void main(float3 aPos, float2 aShape, float2 aPicture, float4 aColor, uniform float4 uPlace,
+          float4 out vPosition : POSITION, float2 out vShape : TEXCOORD0, float2 out vPicture : TEXCOORD1, float4 out vColor : COLOR)
+{
+    vPosition = float4(aPos.x * uPlace.x + uPlace.y, aPos.y * uPlace.z + uPlace.w, 1.0 - 2.0 * aPos.z, 1.0);
+    vShape = aShape;
+    vPicture = aPicture;
+    vColor = aColor;
+}
+)";
+const char *kVeilFragmentCg = R"(
+half4 main(float2 vShape : TEXCOORD0, float2 vPicture : TEXCOORD1, half4 vColor : COLOR,
+           uniform sampler2D uShape, uniform sampler2D uPicture) : COLOR
+{
+    half shape = tex2D<half4>(uShape, vShape).a;
+    half3 picture = tex2D<half4>(uPicture, vPicture).rgb;
+    return half4(picture * vColor.rgb, shape * vColor.a);
+}
+)";
+struct VeilProgram
+{
+    GLuint program = 0;
+    GLint place = -1, shape = -1, picture = -1;
+};
+bool initializeVeilProgram(VeilProgram &veil)
+{
+    const GLuint vertex = compileCg(GL_CG_VERTEX_SHADER_EXT, kVeilVertexCg);
+    const GLuint fragment = vertex ? compileCg(GL_CG_FRAGMENT_SHADER_EXT, kVeilFragmentCg) : 0u;
+    if (!fragment)
+    {
+        if (vertex) glDeleteShader(vertex);
+        return false;
+    }
+    const GLuint program = glCreateProgram();
+    glAttachShader(program, vertex);
+    glAttachShader(program, fragment);
+    glBindAttribLocation(program, 0, "aPos");
+    glBindAttribLocation(program, 1, "aShape");
+    glBindAttribLocation(program, 2, "aPicture");
+    glBindAttribLocation(program, 3, "aColor");
+    glLinkProgram(program);
+    glDeleteShader(vertex);
+    glDeleteShader(fragment);
+    GLint linked = 0;
+    glGetProgramiv(program, GL_LINK_STATUS, &linked);
+    veil = {program, glGetUniformLocation(program, "uPlace"), glGetUniformLocation(program, "uShape"), glGetUniformLocation(program, "uPicture")};
+    if (linked && veil.place >= 0 && veil.shape >= 0 && veil.picture >= 0)
+        return true;
+    std::fprintf(stderr, "[native-veil] the program cannot be used\n");
+    glDeleteProgram(program);
+    veil = {};
+    return false;
 }
 
 std::array<float, 16> lookAt(const Camera &camera)
@@ -741,24 +984,53 @@ std::vector<std::uint16_t> triangleList(const MeshData &mesh, const Submesh &sub
     return out;
 }
 
+struct BufferGone
+{
+    GLuint buffer;
+    std::uint32_t pictures; // until it can go
+};
+std::vector<BufferGone> g_buffersGone;
+
 void deleteParts(std::vector<DrawPart> &parts)
 {
     for (DrawPart &part : parts)
     {
         for (GpuSkinPart &skin : part.gpuSkinParts)
         {
-            if (skin.vertexBuffer)
-                glDeleteBuffers(1, &skin.vertexBuffer);
-            if (skin.indexBuffer)
-                glDeleteBuffers(1, &skin.indexBuffer);
+            for (const GLuint buffer : {skin.vertexBuffer, skin.indexBuffer})
+                if (buffer && skin.vertexPlace) // see gpuBuffer below
+                    g_buffersGone.push_back({buffer, 6u});
+                else if (buffer)
+                    glDeleteBuffers(1, &buffer);
         }
         if (part.vertexBuffer)
             glDeleteBuffers(1, &part.vertexBuffer);
+        const auto deleteLayers = [](DrawPart::Layers &layers) {
+            for (DrawPart::LayerCopy *copy : {&layers.dual, &layers.env})
+                if (copy->vertexBuffer)
+                    glDeleteBuffers(1, &copy->vertexBuffer);
+        };
+        deleteLayers(part.layers);
         for (DrawPart::Instance &instance : part.instances)
+        {
             if (instance.vertexBuffer)
                 glDeleteBuffers(1, &instance.vertexBuffer);
+            deleteLayers(instance.layers);
+        }
+        if (part.gpuBuffer)
+        {
+            // Drawn in batches that vitaGL knows only the first buffer of: it would give the memory away under the GPU's eyes.
+            g_buffersGone.push_back({part.gpuBuffer, 6u});
+            g_buffersGone.push_back({part.indexBuffer, 6u});
+            part.indexBuffer = 0;
+        }
+        for (DrawPart::Colors &colors : part.colors)
+            if (colors.buffer)
+                glDeleteBuffers(1, &colors.buffer);
         if (part.indexBuffer)
             glDeleteBuffers(1, &part.indexBuffer);
+        if (part.copyIndexBuffer)
+            glDeleteBuffers(1, &part.copyIndexBuffer);
     }
     parts.clear();
 }
@@ -803,11 +1075,25 @@ public:
             // Budget includes 72 palette rows and the remaining camera,
             // material and four directional/four local light parameters.
             if (uniformVectors >= 111 && vertexAttributes >= 6)
+            {
                 m_gpuSkinEnabled = initializeSkinProgram(m_skinProgram);
+                if (m_gpuSkinEnabled)
+                    initializeSkinProgram(m_skinSolidProgram, true); // without it the other one is used
+            }
             else
                 std::fprintf(stderr, "[native-skin] insufficient shader limits; keeping CPU skinning\n");
             if (!m_gpuSkinEnabled)
                 std::fprintf(stderr, "[native-skin] GPU route unavailable; keeping CPU skinning\n");
+        }
+        if (const char *veil = std::getenv("P3FES_VEILS"); !(veil && *veil == '0'))
+        {
+            std::lock_guard<std::recursive_mutex> lock(ps2xVitaGlMutex());
+            initializeVeilProgram(m_veilProgram);
+        }
+        if (const char *v = std::getenv("P3FES_GPU_MESHES"); !(v && *v == '0'))
+        {
+            std::lock_guard<std::recursive_mutex> lock(ps2xVitaGlMutex());
+            compileGpuMeshes();
         }
         m_open = true;
         return true;
@@ -827,12 +1113,26 @@ public:
                 if (target.framebuffer)
                     glDeleteFramebuffers(1, &target.framebuffer);
             m_targets.clear();
+            for (SpareTarget &spare : m_spareTargets)
+            {
+                glDeleteFramebuffers(1, &spare.target.framebuffer);
+                glDeleteTextures(1, &spare.texture);
+            }
+            m_spareTargets.clear();
             m_target = nullptr;
             flushScreenBatch();
+            for (GLuint &buffer : m_copies.buffers)
+                if (buffer)
+                {
+                    glDeleteBuffers(1, &buffer);
+                    buffer = 0;
+                }
             for (const GLuint page : m_atlasPages)
                 glDeleteTextures(1, &page);
             m_atlasPages.clear();
             m_atlas.clear();
+            closeHd();
+            deleteGone(true);
             m_smallTextures.clear();
             for (auto &[name, texture] : m_textures)
                 if (texture)
@@ -842,6 +1142,12 @@ public:
             if (m_skinProgram.program)
                 glDeleteProgram(m_skinProgram.program);
             m_skinProgram = {};
+            if (m_skinSolidProgram.program)
+                glDeleteProgram(m_skinSolidProgram.program);
+            m_skinSolidProgram = {};
+            if (m_veilProgram.program)
+                glDeleteProgram(m_veilProgram.program);
+            m_veilProgram = {};
             m_gpuSkinEnabled = false;
             m_gpuSkinReportFrames = 0;
             m_gpuSkinDraws = 0;
@@ -864,8 +1170,7 @@ public:
             error = "renderer is not open";
             return false;
         }
-        const std::uint64_t expected = static_cast<std::uint64_t>(source.width) * source.height * 4u;
-        if (source.name.empty() || source.width == 0u || source.height == 0u || expected != source.rgba.size())
+        if (source.name.empty() || !source.complete())
         {
             error = "invalid RGBA texture payload";
             return false;
@@ -876,23 +1181,68 @@ public:
         const std::string key = textureKey(source.name);
         if (m_targets.find(key) != m_targets.end())
             return true; // the name is a render target: its pixels come from beginTextureTarget passes
+        if (source.compact())
+        {
+            if (m_textures.find(key) != m_textures.end())
+                removeTextureLocked(source.name);
+            else
+            {
+                leaveMesh();
+                dropSmallTexture(key);
+            }
+            void *memory = nullptr;
+            const GLuint texture = makeCompact(source, memory);
+            if (!texture)
+            {
+                error = "no memory for a compact texture";
+                return false;
+            }
+            m_textures.emplace(key, texture);
+            m_compactMemory[texture] = memory;
+            m_textureSizes.emplace(key, std::array<std::uint32_t, 2>{source.width, source.height});
+            if (source.lowestAlpha == 255u)
+                m_solidTextures.insert(texture);
+            else
+                m_solidTextures.erase(texture);
+            return true;
+        }
         const auto existing = m_textures.find(key);
         const auto size = m_textureSizes.find(key);
-        if (existing != m_textures.end() && size != m_textureSizes.end() &&
+        if (existing != m_textures.end() && m_compactMemory.count(existing->second) == 0u && size != m_textureSizes.end() &&
             size->second[0] == source.width && size->second[1] == source.height)
         {
             glBindTexture(GL_TEXTURE_2D, existing->second);
             glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, static_cast<GLsizei>(source.width),
-                            static_cast<GLsizei>(source.height), GL_RGBA, GL_UNSIGNED_BYTE, source.rgba.data());
+                            static_cast<GLsizei>(source.height), GL_RGBA, GL_UNSIGNED_BYTE,
+                            m_swizzledTextures.count(existing->second) != 0u ? swizzled(source) : source.rgba.data());
+            markSolid(existing->second, source);
             storeSmallTexture(key, source);
             return true;
         }
-        removeTextureLocked(source.name);
+        if (existing != m_textures.end())
+            removeTextureLocked(source.name);
+        else // its HD picture may be there already
+        {
+            leaveMesh();
+            dropSmallTexture(key);
+        }
         GLuint texture = 0;
         glGenTextures(1, &texture);
         glBindTexture(GL_TEXTURE_2D, texture);
+        const bool inSquares = texture != 0u && g_ps2SwizzleTextures.load(std::memory_order_relaxed) && detail::canSwizzle(source.width, source.height);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, static_cast<GLsizei>(source.width), static_cast<GLsizei>(source.height),
-                     0, GL_RGBA, GL_UNSIGNED_BYTE, source.rgba.data());
+                     0, GL_RGBA, GL_UNSIGNED_BYTE, inSquares ? swizzled(source) : source.rgba.data());
+        m_swizzledTextures.erase(texture);
+        if (SceGxmTexture *const gxm = inSquares ? vglGetGxmTexture(GL_TEXTURE_2D) : nullptr)
+        {
+            // Only the type in the texture's words differs (3 bits: 3 linear, 5 swizzled), so vitaGL's own handling goes on.
+            std::uint32_t words[4];
+            static_assert(sizeof(words) == sizeof(*gxm));
+            std::memcpy(words, gxm, sizeof(words));
+            words[1] = (words[1] & 0x1FFFFFFFu) | 0xA0000000u;
+            std::memcpy(gxm, words, sizeof(words));
+            m_swizzledTextures.insert(texture);
+        }
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
@@ -903,9 +1253,86 @@ public:
             return false;
         }
         m_textures.emplace(key, texture);
+        markSolid(texture, source);
         m_textureSizes.emplace(key, std::array<std::uint32_t, 2>{source.width, source.height});
         storeSmallTexture(key, source);
         return true;
+    }
+
+    std::shared_ptr<HdMemory> beginHdTexture(std::string_view name, std::uint32_t width, std::uint32_t height, bool ahead) override
+    {
+        std::lock_guard<std::recursive_mutex> lock(ps2xVitaGlMutex());
+        const std::string key = textureKey(name);
+        const std::size_t bytes = static_cast<std::size_t>(width) * height;
+        const auto twoToThe = [](std::uint32_t v) { return v >= 8u && v <= 2048u && (v & (v - 1u)) == 0u; };
+        if (!twoToThe(width) || !twoToThe(height) || (!ahead && m_textures.find(key) == m_textures.end()) || m_hd.count(key) != 0u ||
+            (ahead && m_hdBytes + bytes > kHdMostAhead) || hdFree() < bytes + (ahead ? 2u : 1u) * kHdLeaveFree)
+            return nullptr;
+        auto memory = std::make_shared<HdMemory>();
+        const GLuint texture = makeHdObject(width, height, memory->pixels);
+        if (!texture)
+            return nullptr;
+        m_hd.emplace(key, HdTexture{texture, memory, bytes, m_frameNumber});
+        m_hdBytes += bytes;
+        return memory;
+    }
+
+    bool placeHdSmall(std::string_view name, std::uint32_t width, std::uint32_t height, const std::uint8_t *blocks) override
+    {
+        std::lock_guard<std::recursive_mutex> lock(ps2xVitaGlMutex());
+        const std::string key = textureKey(name);
+        if (!detail::screenAtlasEnabled() || m_textures.find(key) == m_textures.end() || m_hdSmall.count(key) != 0u)
+            return false;
+        const int w = static_cast<int>(width / 2u), h = static_cast<int>(height / 2u); // in blocks
+        const detail::AtlasSlot slot = m_hdAtlas.allocate(w, h, m_frameNumber);
+        if (!slot.valid())
+            return false;
+        while (static_cast<int>(m_hdPages.size()) <= slot.page)
+        {
+            HdPage page;
+            if (hdFree() >= kHdPageBlocks * kHdPageBlocks * 16u + kHdLeaveFree)
+                page.texture = makeHdObject(kHdPageBlocks * 4u, kHdPageBlocks * 4u, page.pixels);
+            if (!page.texture)
+            {
+                m_hdAtlas.release(slot, m_frameNumber);
+                return false;
+            }
+            m_hdPages.push_back(page);
+            m_hdBytes += kHdPageBlocks * kHdPageBlocks * 16u;
+        }
+        // The slot is unused by every picture under way (AtlasAllocator::kReuseDelay), so the page is written in place.
+        std::uint8_t *const page = static_cast<std::uint8_t *>(m_hdPages[static_cast<std::size_t>(slot.page)].pixels);
+        const auto spread = [](std::uint32_t v) {
+            v = (v | v << 8u) & 0x00FF00FFu;
+            v = (v | v << 4u) & 0x0F0F0F0Fu;
+            v = (v | v << 2u) & 0x33333333u;
+            return (v | v << 1u) & 0x55555555u;
+        };
+        for (int y = 0; y < h + 2; ++y)
+            for (int x = 0; x < w + 2; ++x, blocks += 16)
+                std::memcpy(page + 16u * (spread(static_cast<std::uint32_t>(slot.x - 1 + x)) << 1u | spread(static_cast<std::uint32_t>(slot.y - 1 + y))), blocks, 16u);
+        m_hdSmall.emplace(key, slot);
+        return true;
+    }
+
+    void forgetHdAhead(std::string_view name) override
+    {
+        std::lock_guard<std::recursive_mutex> lock(ps2xVitaGlMutex());
+        const std::string key = textureKey(name);
+        if (m_textures.find(key) == m_textures.end()) // else it goes with the texture
+            dropHd(key);
+    }
+    HdState hdState(std::string_view name) const override
+    {
+        const std::string key = textureKey(name);
+        if (const auto found = m_hd.find(key); found != m_hd.end())
+            return found->second.memory->state.load(std::memory_order_acquire) == HdMemory::Written ? HdState::There : HdState::Coming;
+        return m_hdSmall.count(key) != 0u ? HdState::There : HdState::None;
+    }
+    void setHdForScreen(bool on) override { m_hdForScreen = on; }
+    HdUse hdUse() const override
+    {
+        return {static_cast<unsigned>(m_hd.size()), static_cast<unsigned>(m_hdPages.size()), m_hdEvictions, m_hdBytes};
     }
 
     void removeTexture(std::string_view name) override
@@ -986,6 +1413,7 @@ public:
                 part.material.color = part.color;
             if (part.skinned && meshFastRegenEnabled())
                 detail::orderSkinnedVertices(part.sourceVertices, indices, part.skinLayout);
+            part.solidVertices = std::all_of(part.sourceVertices.begin(), part.sourceVertices.end(), [](const Vertex &v) { return v.color[3] == 255u; });
             std::vector<GpuVertex> vertices(part.sourceVertices.size());
             for (std::size_t i = 0; i < part.sourceVertices.size(); ++i)
             {
@@ -1067,7 +1495,7 @@ public:
             glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizei>(indices.size() * sizeof(std::uint16_t)),
                          indices.data(), GL_STATIC_DRAW);
             part.indexCount = static_cast<GLsizei>(indices.size());
-            if (meshMergeEnabled() && !part.skinned && part.sourceVertices.size() <= meshMergeMaxVerts())
+            if (!part.skinned && part.sourceVertices.size() <= (meshMergeEnabled() ? meshMergeMaxVerts() : meshCopiesEnabled() ? kCopyMaxVerts : 0u))
                 part.cpuIndices = indices;
             if (!part.vertexBuffer || !part.indexBuffer)
             {
@@ -1154,6 +1582,27 @@ public:
             created.width = width;
             created.height = height;
             GLuint texture = 0;
+            bool kept = false;
+            for (auto spare = m_spareTargets.begin(); spare != m_spareTargets.end(); ++spare)
+                if (spare->target.width == width && spare->target.height == height)
+                {
+                    created = spare->target;
+                    texture = spare->texture;
+                    m_spareTargets.erase(spare);
+                    kept = true;
+                    break;
+                }
+            if (kept)
+            {
+                glBindFramebuffer(GL_FRAMEBUFFER, created.framebuffer);
+                glDisable(GL_SCISSOR_TEST);
+                glViewport(0, 0, width, height);
+                glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+                glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+                glClear(GL_COLOR_BUFFER_BIT); // nothing of the last picture
+            }
+            else
+            {
             glGenTextures(1, &texture);
             glBindTexture(GL_TEXTURE_2D, texture);
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
@@ -1165,11 +1614,13 @@ public:
             glBindFramebuffer(GL_FRAMEBUFFER, created.framebuffer);
             glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
             glBindTexture(GL_TEXTURE_2D, 0);
+            }
             target = m_targets.emplace(key, created).first;
             m_textures[key] = texture;
+            m_solidTextures.erase(texture);
             m_textureSizes[key] = {static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height)};
-            std::fprintf(stderr, "[p3fes-native] render target %s %dx%d fbo=%u texture=%u\n", key.c_str(), width, height,
-                         created.framebuffer, texture);
+            std::fprintf(stderr, "[p3fes-native] render target %s %dx%d fbo=%u texture=%u%s\n", key.c_str(), width, height,
+                         created.framebuffer, texture, kept ? " (kept)" : "");
         }
         m_target = &target->second;
         glBindFramebuffer(GL_FRAMEBUFFER, m_target->framebuffer);
@@ -1217,10 +1668,25 @@ public:
     void beginFrame(const Camera &camera, ClearColor clear) override
     {
         leaveMesh();
+        const int glCache = g_ps2MeshGlCache.load(std::memory_order_relaxed);
+        m_gl.on = (glCache < 0 ? meshGlCacheEnabled() : glCache != 0) || m_merge.enabled;
         ++m_instanceFrame;
         m_screenZLayers.clear();
         m_camera = camera;
         BeginDrawing(); // holds ps2xVitaGlMutex until EndDrawing
+        ++m_frameNumber;
+        tidyHd();
+        if (!m_gone.empty())
+            deleteGone(false);
+        for (std::size_t i = 0; i < g_buffersGone.size();)
+            if (--g_buffersGone[i].pictures != 0u)
+                ++i;
+            else
+            {
+                glDeleteBuffers(1, &g_buffersGone[i].buffer);
+                g_buffersGone[i] = g_buffersGone.back();
+                g_buffersGone.pop_back();
+            }
         const int hostWidth = std::max(GetScreenWidth(), 1);
         const int hostHeight = std::max(GetScreenHeight(), 1);
         const FitViewport viewport = worldViewport();
@@ -1300,8 +1766,764 @@ public:
         ++t.calls;
     }
 
+    void beginCopies(MeshId id, std::size_t count) override
+    {
+        m_copies.active = false;
+        const auto found = m_meshes.find(id);
+        // one part, so that a copy is one draw and the order of the draws stays what it was
+        if (!meshCopiesEnabled() || m_gl.on || count < 2u || found == m_meshes.end() || found->second.size() != 1u)
+            return;
+        DrawPart &part = found->second.front();
+        if (part.cpuIndices.empty() || part.sourceVertices.size() > kCopyMaxVerts)
+            return;
+        flushScreenBatch();
+        m_copies.active = true;
+        m_copies.id = id;
+        m_copies.expected = count;
+    }
+    void endCopies() override
+    {
+        if (!m_copies.active)
+            return;
+        flushCopies();
+        m_copies.active = false;
+    }
+
+    // Nothing shows through: every vertex, the material and the texture have alpha 255, so blending over the picture gives
+    // the part's own colour and the alpha test lets all through. Drawn without both, the picture is the same, but the GPU
+    // sees that what is behind is hidden and shades each pixel once. The game asks for both on nearly everything.
+    static bool solidPart(const DrawPart &part, const MeshDrawState &state, const MeshDrawState::BlendState *blend,
+                          std::uint8_t materialAlpha, bool solidTexture)
+    {
+        if (!part.solidVertices || materialAlpha != 255u || !solidTexture || !g_ps2SolidParts.load(std::memory_order_relaxed))
+            return false;
+        if (state.blendEnabled && blend && blend->enabled &&
+            (blend->subtract || rwBlendFactor(blend->src) != GL_SRC_ALPHA || rwBlendFactor(blend->dst) != GL_ONE_MINUS_SRC_ALPHA))
+            return false;
+        if (!state.alphaTest.enabled)
+            return true;
+        const unsigned reference = alphaTestFbOnly(state.alphaTest) && !part.skinned
+            ? alphaTestScaledReference(state.alphaTest.reference) : state.alphaTest.reference;
+        switch (state.alphaTest.function & 7u)
+        {
+        case 1u: case 5u: return true;                 // always, >=
+        case 3u: case 4u: return reference == 255u;    // <=, ==
+        case 6u: case 7u: return reference < 255u;     // >, !=
+        default: return false;                         // never, <
+        }
+    }
+    bool solidPart(const DrawPart &part, const MeshDrawState &state, const MeshDrawState::BlendState *blend,
+                   std::uint8_t materialAlpha, GLuint texture) const
+    {
+        return solidPart(part, state, blend, materialAlpha, texture == 0u || m_solidTextures.count(texture) != 0u);
+    }
+    void markSolid(GLuint texture, const TextureData &source)
+    {
+        std::uint32_t all = 0xFFFFFFFFu;
+        const std::uint8_t *p = source.rgba.data();
+        for (std::size_t i = 0; i < source.rgba.size() && all >> 24u == 255u; i += 256u) // a portrait ends it in its first corner
+            for (std::size_t k = i, end = std::min(i + 256u, source.rgba.size()); k + 4u <= end; k += 4u)
+            {
+                std::uint32_t texel;
+                std::memcpy(&texel, p + k, 4u);
+                all &= texel;
+            }
+        if (all >> 24u == 255u)
+            m_solidTextures.insert(texture);
+        else
+            m_solidTextures.erase(texture);
+    }
+    const void *swizzled(const TextureData &source)
+    {
+        detail::swizzle32(reinterpret_cast<const std::uint32_t *>(source.rgba.data()), source.width, source.height, m_swizzled);
+        return m_swizzled.data();
+    }
+    std::vector<std::uint32_t> m_swizzled;
+    std::unordered_set<GLuint> m_swizzledTextures;
+    std::unordered_set<GLuint> m_solidTextures;
+    std::uint32_t m_solidParts = 0, m_otherParts = 0; // since the last report
+
+    static GLuint compileOnce(GLuint &shader, bool &tried, GLenum type, const std::string &source)
+    {
+        if (!tried)
+        {
+            tried = true;
+            shader = compileCg(type, source.c_str());
+        }
+        return shader;
+    }
+    // All shaders at the start of the game, for they take a tenth of a second each. A program is two of them, put together when needed.
+    void compileGpuMeshes()
+    {
+        for (int kind = 0; kind < 5; ++kind)
+            compileOnce(m_gpuMeshVertex[kind], m_gpuMeshVertexTried[kind], GL_CG_VERTEX_SHADER_EXT, gpuMeshVertexSource((kind & 1) != 0, (kind & 2) != 0, kind == 4));
+        for (int kind = 0; kind < 10; ++kind)
+            compileOnce(m_gpuMeshFragment[kind], m_gpuMeshFragmentTried[kind], GL_CG_FRAGMENT_SHADER_EXT, gpuMeshFragmentSource(kind / 2, (kind & 1) != 0));
+        std::vector<std::uint8_t> white(8u * 8u * 4u, 255u);
+        glGenTextures(1, &m_whiteTexture);
+        glBindTexture(GL_TEXTURE_2D, m_whiteTexture);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, white.data());
+        glBindTexture(GL_TEXTURE_2D, 0);
+    }
+    // `blending`: vitaGL patches a program again whenever it is used with another blending than before, so each has its own.
+    const GpuMeshProgram *gpuMeshProgram(bool bent, bool reflection, int test, bool fog, bool blending, bool plain = false)
+    {
+        const int v = plain ? 4 : (bent ? 1 : 0) | (reflection ? 2 : 0), f = test * 2 + (fog ? 1 : 0);
+        GpuMeshProgram &made = m_gpuMeshPrograms[(v * 10 + f) * 2 + (blending ? 1 : 0)];
+        if (!made.tried)
+        {
+            made.tried = true;
+            if (!m_gpuMeshVertex[v] || !m_gpuMeshFragment[f])
+                return nullptr;
+            const GLuint program = glCreateProgram();
+            glAttachShader(program, m_gpuMeshVertex[v]);
+            glAttachShader(program, m_gpuMeshFragment[f]);
+            const char *const names[] = {"aPos", "aTex", "aColor", "aNormal", "aBones", "aWeights"};
+            for (GLuint i = 0; i < (bent ? 6u : 4u); ++i)
+                glBindAttribLocation(program, i, names[i]);
+            glLinkProgram(program);
+            GLint linked = 0;
+            glGetProgramiv(program, GL_LINK_STATUS, &linked);
+            const auto at = [program](const char *name) {
+                const GLint location = glGetUniformLocation(program, (std::string(name) + "[0]").c_str());
+                return location >= 0 ? location : glGetUniformLocation(program, name);
+            };
+            GpuMeshProgram ready{program, at("uDraw"), at("uFog"), at("uTest"), true};
+            const GLint sampler = glGetUniformLocation(program, "uTexture");
+            if (!linked || ready.draw < 0 || sampler < 0 || (fog && ready.fog < 0) || (test && ready.test < 0))
+            {
+                std::fprintf(stderr, "[native-gpu-mesh] program %d/%d cannot be used\n", v, f);
+                glDeleteProgram(program);
+                return nullptr;
+            }
+            made = ready;
+            glUseProgram(program);
+            glUniform1i(sampler, 0);
+            m_gpuMeshUsed = program;
+        }
+        return made.program ? &made : nullptr;
+    }
+    void leaveGpuMesh()
+    {
+        if (m_gpuMeshUsed == 0u)
+            return;
+        glUseProgram(0);
+        for (GLuint attribute = 0; attribute < 6u; ++attribute)
+            glDisableVertexAttribArray(attribute);
+        m_gpuMeshUsed = 0u;
+    }
+    static const void *gpuPlace(GLenum target) // of the buffer that is bound
+    {
+        const void *at = glMapBuffer(target, GL_WRITE_ONLY);
+        glUnmapBuffer(target);
+        return at;
+    }
+    // The vertices for recordRigid. False: something the shaders do not cover.
+    static bool gpuVertices(DrawPart &part)
+    {
+        if (part.gpuTried)
+            return part.gpuUsable;
+        part.gpuTried = true;
+        if (part.skinned)
+        {
+            if (part.gpuSkinParts.empty())
+                return false;
+            for (const Vertex &v : part.sourceVertices)
+            {
+                float sum = 0.0f;
+                for (const float w : v.weights)
+                {
+                    if (!(w >= 0.0f && w < 1.0e6f))
+                        return false;
+                    sum += w;
+                }
+                if (!(sum > 1.0e-6f))
+                    return false;
+            }
+            for (GpuSkinPart &skin : part.gpuSkinParts)
+            {
+                if (skin.paletteBones.size() > 24u)
+                    return false;
+                glBindBuffer(GL_ARRAY_BUFFER, skin.vertexBuffer);
+                skin.vertexPlace = gpuPlace(GL_ARRAY_BUFFER);
+                glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, skin.indexBuffer);
+                skin.indexPlace = gpuPlace(GL_ELEMENT_ARRAY_BUFFER);
+                if (!skin.vertexPlace || !skin.indexPlace)
+                    return false;
+            }
+            return part.gpuUsable = true;
+        }
+        std::vector<GpuRigidVertex> vertices(part.sourceVertices.size());
+        for (std::size_t i = 0; i < vertices.size(); ++i)
+        {
+            const Vertex &in = part.sourceVertices[i];
+            GpuRigidVertex &out = vertices[i];
+            std::copy(in.position.begin(), in.position.end(), out.position);
+            std::copy(in.texCoord.begin(), in.texCoord.end(), out.uv);
+            std::copy(in.color.begin(), in.color.end(), out.color);
+            const float length = std::sqrt(in.normal[0] * in.normal[0] + in.normal[1] * in.normal[1] + in.normal[2] * in.normal[2]);
+            for (int c = 0; c < 3; ++c)
+                out.normal[c] = length > 1.0e-8f ? static_cast<std::int16_t>(std::lround(in.normal[c] / length * 32767.0f)) : 0;
+            out.normal[3] = 0;
+            const bool second = in.weights[2] == 1.0f; // see decodeNativeMesh
+            part.gpuSecondUv = part.gpuSecondUv || second;
+            out.uv1[0] = second ? in.weights[0] : in.texCoord[0];
+            out.uv1[1] = second ? in.weights[1] : in.texCoord[1];
+        }
+        glGenBuffers(1, &part.gpuBuffer);
+        glBindBuffer(GL_ARRAY_BUFFER, part.gpuBuffer);
+        glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizei>(vertices.size() * sizeof(GpuRigidVertex)), vertices.data(), GL_STATIC_DRAW);
+        part.gpuPlace = gpuPlace(GL_ARRAY_BUFFER);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, part.indexBuffer);
+        part.gpuIndexPlace = gpuPlace(GL_ELEMENT_ARRAY_BUFFER);
+        return part.gpuUsable = part.gpuBuffer != 0u && part.gpuPlace && part.gpuIndexPlace;
+    }
+    // Parts in batches (called rigid, but those that bend are among them). A draw of its own costs 75 to 165 us on the Vita (state, texture, arrays, matrices), and a boss made
+    // of plates has 150, a room 60 to 90. Here a draw is first only written down, with its numbers; when something else has to
+    // be drawn all of them go out in the same order. Neighbours that need the same settings go out in one call that only
+    // changes the numbers and the addresses (vglMultiDrawElementsUniform4fv).
+    struct RigidKey
+    {
+        const GpuMeshProgram *program;
+        GLuint texture;
+        ResolvedSampler sampler;
+        MeshDrawState::CullMode cull;
+        bool depthTest, depthWrite, blend, subtract, fog, bias, secondUv, bent;
+        GLenum source, destination;
+        std::uint8_t reference;
+        std::int8_t rows;
+        std::array<float, 8> fogRows;
+        bool operator==(const RigidKey &) const = default;
+    };
+    struct RigidDraw
+    {
+        std::uint32_t numbers; // where they are in the list
+        GLsizei count;
+        GLuint vertices, indices;
+        const std::uint8_t *vertexPlace, *indexPlace;
+        std::uint32_t next; // of its run
+    };
+    struct RigidRun
+    {
+        RigidKey key;
+        std::uint32_t first, last, count;
+        bool free;
+    };
+    struct RigidList
+    {
+        std::vector<RigidDraw> draws;
+        std::vector<RigidRun> runs;
+        std::vector<float> numbers;
+        // free: the order among such draws does not matter (solid ones, for the depths decide; added light), so one can
+        // join an earlier run of its kind as long as only free ones lie between.
+        void add(const RigidKey &key, const RigidDraw &draw, bool free)
+        {
+            const std::uint32_t at = static_cast<std::uint32_t>(draws.size());
+            draws.push_back(draw);
+            for (std::size_t i = runs.size(), end = i > 96u ? i - 96u : 0u; i > end; --i)
+            {
+                RigidRun &run = runs[i - 1u];
+                if (run.free == free && run.key == key)
+                {
+                    draws[run.last].next = at;
+                    run.last = at;
+                    ++run.count;
+                    return;
+                }
+                if (!free || !run.free)
+                    break;
+            }
+            if (!runs.empty())
+                ++breaks[free ? 0 : runs.back().free ? 1 : runs.back().key.texture != key.texture ? 2 : runs.back().key.program != key.program ? 3 :
+                         runs.back().key.depthWrite != key.depthWrite || runs.back().key.blend != key.blend || runs.back().key.source != key.source ||
+                         runs.back().key.destination != key.destination || runs.back().key.subtract != key.subtract ? 4 : 5];
+            if (free && resourceDiagEnabled()) // the same settings behind something in between, the same picture with other settings, a new picture
+            {
+                int why = 2;
+                for (const RigidRun &run : runs)
+                    if (run.key == key)
+                        why = 0;
+                    else if (run.key.texture == key.texture && why == 2)
+                        why = 1;
+                ++solids[why];
+            }
+            runs.push_back({key, at, at, 1u, free});
+        }
+        std::uint32_t solids[3]{}, breaks[6]{}; // why a run began, since the last report
+        void clear()
+        {
+            draws.clear();
+            runs.clear();
+            numbers.clear();
+        }
+    };
+    struct RigidStep // of one mesh, until it is sure that all of its parts can go this way
+    {
+        RigidKey key;
+        RigidDraw draw;
+        std::array<float, 64> numbers;
+        const DrawPart *part;
+        bool layer, solid;
+    };
+    RigidList m_rigid, m_rigidLayers; // the layers come after all the parts, see recordRigid
+    std::vector<RigidStep> m_rigidSteps;
+    std::vector<vglMultiDrawCmd> m_rigidCommands;
+    std::uint32_t m_rigidRuns = 0, m_rigidDraws = 0, m_rigidFlushes = 0; // since the last report
+    std::uint64_t m_rigidUs = 0;
+
+    // The square of a normal's length after the model has turned it, as nine numbers the shader puts together: see gpuMeshVertexSource
+    static void stretch(const float *m, float turn, float *numbers)
+    {
+        const auto both = [&](int a, int b) { return turn * turn * (m[a] * m[b] + m[a + 1] * m[b + 1] + m[a + 2] * m[b + 2]); };
+        numbers[35] = both(0, 0);
+        numbers[39] = both(4, 4);
+        numbers[43] = both(8, 8);
+        numbers[51] = 2.0f * both(0, 4);
+        numbers[55] = 2.0f * both(0, 8);
+        numbers[59] = 2.0f * both(4, 8);
+    }
+    static int gpuTest(const AlphaTestState &test) // -1: no shader for it
+    {
+        if (!test.enabled)
+            return 0;
+        switch (test.function & 7u)
+        {
+        case 1u: return 0;
+        case 2u: return 3;
+        case 3u: return 4;
+        case 5u: return test.reference == 0u ? 0 : 1;
+        case 6u: return 2;
+        case 7u: return test.reference == 0u ? 2 : -1;
+        default: return -1;
+        }
+    }
+    bool recordRigid(MeshId id, const Matrix4 &model, const MeshDrawState &state)
+    {
+        if (m_gl.on || m_whiteTexture == 0u || !g_ps2GpuMeshes.load(std::memory_order_relaxed))
+            return false;
+        const auto found = m_meshes.find(id);
+        if (found == m_meshes.end())
+            return false;
+        const auto no = [&](int why) {
+            ++m_gpuMeshNot[why];
+            return false;
+        };
+        for (DrawPart &part : found->second)
+        {
+            for (const GpuSkinPart &skin : part.gpuSkinParts)
+                for (const std::uint8_t bone : skin.paletteBones)
+                    if (part.skinned && bone >= state.skinPalette.size())
+                        return no(5);
+            if (!part.skinned && part.draws < 2u) // things that are made anew for each picture are not worth a buffer
+                return ++part.draws, no(0);
+        }
+        if (!state.gouraudShading)
+            return no(1);
+        const float *m = model.data();
+        const float size = m[0] * m[0] + m[1] * m[1] + m[2] * m[2];
+        const bool sized = size > 1.0e-12f && size < 1.0e12f;
+        const float turn = sized ? 1.0f / std::sqrt(size) : 1.0f;
+        const auto intoPart = [&](const std::array<float, 3> &d, float sign, float *out) {
+            for (int c = 0; c < 3; ++c)
+                out[c] = sign * turn * (m[c * 4] * d[0] + m[c * 4 + 1] * d[1] + m[c * 4 + 2] * d[2]);
+        };
+        const auto find = [&](const std::string &name) {
+            const auto texture = name.empty() ? m_textures.end() : m_textures.find(textureKey(name));
+            return texture == m_textures.end() ? GLuint{0} : texture->second;
+        };
+        RigidKey base{};
+        base.cull = state.cullMode;
+        base.depthTest = state.depthTest;
+        base.depthWrite = state.depthWrite;
+        base.fog = state.fog.enabled;
+        if (base.fog)
+        {
+            const float range = state.fog.end - state.fog.start;
+            const bool some = std::fabs(range) > 1.0e-8f;
+            base.fogRows = {state.fog.color[0] / 255.0f, state.fog.color[1] / 255.0f, state.fog.color[2] / 255.0f, 1.0f,
+                            some ? state.fog.end : 0.0f, some ? 1.0f / range : 0.0f, 0.0f, 0.0f};
+        }
+        alignas(16) float place[16];
+        matrixRows(multiplyMatrix(currentProjection(), multiplyMatrix(currentView(), model)), place);
+        m_rigidSteps.clear();
+        for (DrawPart &part : found->second)
+        {
+            const auto &color = part.materialIndex < state.materialColors.size() ? state.materialColors[part.materialIndex] : part.color;
+            const MeshDrawState::BlendState *blend = part.materialIndex < state.materialBlends.size() ? &state.materialBlends[part.materialIndex] : nullptr;
+            const GLuint texture = find(part.materialIndex < state.materialTextures.size() ? state.materialTextures[part.materialIndex] : part.textureName);
+            const MeshDrawState::DualPass *dual = part.materialIndex < state.materialDualPasses.size() && state.materialDualPasses[part.materialIndex].enabled
+                ? &state.materialDualPasses[part.materialIndex] : nullptr;
+            const MeshDrawState::EnvPass *env = part.materialIndex < state.materialEnvPasses.size() && state.materialEnvPasses[part.materialIndex].enabled && part.hasNormals
+                ? &state.materialEnvPasses[part.materialIndex] : nullptr;
+            const GLuint dualTexture = dual ? find(dual->textureName) : 0u, envTexture = env ? find(env->textureName) : 0u;
+            const bool lit = part.lighting && state.lightingEnabled;
+            if (lit && (!state.localLights.empty() || state.directionalLights.size() > 4u))
+                return no(1);
+            if ((lit || envTexture) && !sized)
+                return no(4);
+            const bool solid = solidPart(part, state, blend, color[3], texture);
+            // one that bends uses the register's own test, in one go
+            const bool halves = alphaTestFbOnly(state.alphaTest) && !part.skinned, twice = !solid && halves;
+            const AlphaTestState tested = halves ? alphaTestPassOne(state.alphaTest) : state.alphaTest;
+            const int test = solid ? 0 : gpuTest(tested), layerTest = dualTexture || envTexture ? gpuTest(tested) : 0;
+            const AlphaTestState rest = alphaTestFailPass(state.alphaTest);
+            const bool restDrawn = twice && (rest.function & 7u) != 0u && test != 0;
+            const int restTest = restDrawn ? gpuTest(rest) : 0;
+            if (test < 0 || layerTest < 0 || restTest < 0)
+                return no(3);
+            if (!gpuVertices(part))
+                return no(6);
+
+            RigidStep step;
+            step.layer = false;
+            step.solid = solid && base.depthTest && base.depthWrite;
+            step.part = &part;
+            step.draw = {0u, part.indexCount, part.gpuBuffer, part.indexBuffer, static_cast<const std::uint8_t *>(part.gpuPlace), static_cast<const std::uint8_t *>(part.gpuIndexPlace), 0u};
+            auto &numbers = step.numbers;
+            const auto row = [&](int i) { return numbers.data() + i * 4; };
+            const auto uvRows = [&](const MeshDrawState::UvTransform &uv) {
+                const float rows[8]{uv.enabled ? uv.rightX : 1.0f, uv.enabled ? uv.upX : 0.0f, uv.enabled ? uv.posX : 0.0f, 0.0f,
+                                    uv.enabled ? uv.rightY : 0.0f, uv.enabled ? uv.upY : 1.0f, uv.enabled ? uv.posY : 0.0f, 0.0f};
+                std::memcpy(row(5), rows, sizeof(rows));
+            };
+            std::memcpy(numbers.data(), place, sizeof(place));
+            for (int c = 0; c < 4; ++c)
+                row(4)[c] = static_cast<float>(color[c]) / 255.0f;
+            static const MeshDrawState::UvTransform defaultUv{};
+            uvRows(part.materialIndex < state.materialUvTransforms.size() ? state.materialUvTransforms[part.materialIndex] : defaultUv);
+            std::memset(row(7), 0, 9u * 4u * sizeof(float));
+            stretch(m, turn, numbers.data());
+            if (lit)
+            {
+                for (int c = 0; c < 3; ++c)
+                    row(7)[c] = state.ambientLight[c] * part.material.ambient;
+                row(7)[3] = part.hasPrelight ? 1.0f : 0.0f;
+                for (std::size_t i = 0; i < state.directionalLights.size(); ++i)
+                {
+                    intoPart(state.directionalLights[i].direction, -1.0f, row(8 + static_cast<int>(i)));
+                    for (int c = 0; c < 3; ++c)
+                        row(12 + static_cast<int>(i))[c] = state.directionalLights[i].color[c] * part.material.diffuse;
+                }
+            }
+            if (part.skinned && !lit)
+                row(7)[3] = 1.0f; // there is no shader of its own for the colours alone
+            step.key = base;
+            RigidKey &key = step.key;
+            key.bent = part.skinned;
+            const bool plain = !lit && !part.skinned;
+            key.rows = plain ? 8 : part.skinned ? 88 : 16;
+            key.texture = texture ? texture : m_whiteTexture;
+            key.sampler = resolveMeshSampler(state, part.materialIndex < state.materialSamplers.size() ? &state.materialSamplers[part.materialIndex] : nullptr);
+            key.blend = state.blendEnabled && !solid;
+            key.source = GL_SRC_ALPHA;
+            key.destination = GL_ONE_MINUS_SRC_ALPHA;
+            if (key.blend && blend && blend->enabled)
+            {
+                key.subtract = blend->subtract;
+                key.source = rwBlendFactor(blend->src);
+                key.destination = rwBlendFactor(blend->dst);
+            }
+            key.reference = test ? tested.reference : 0u;
+            if (!(key.program = gpuMeshProgram(part.skinned, false, test, base.fog, key.blend, plain)))
+                return leaveGpuMesh(), no(7);
+            m_rigidSteps.push_back(step);
+            if (restDrawn) // the pixels that failed the test: drawn all the same, but they do not hide anything
+            {
+                RigidStep second = step;
+                second.key.depthWrite = false;
+                second.key.reference = restTest ? rest.reference : 0u;
+                if (!(second.key.program = gpuMeshProgram(part.skinned, false, restTest, base.fog, key.blend, plain)))
+                    return leaveGpuMesh(), no(7);
+                m_rigidSteps.push_back(second);
+            }
+            step.layer = true;
+            key.blend = true;
+            key.subtract = false;
+            key.reference = layerTest ? tested.reference : 0u;
+            if (dualTexture)
+            {
+                RigidStep second = step;
+                second.key.texture = dualTexture;
+                second.key.sampler = resolveMeshSampler(state, &dual->sampler);
+                second.key.source = rwBlendFactor(dual->srcBlend);
+                second.key.destination = rwBlendFactor(dual->dstBlend);
+                second.key.secondUv = part.gpuSecondUv;
+                const MeshDrawState::UvTransform &uv = dual->uvTransform;
+                const float rows[8]{uv.enabled ? uv.rightX : 1.0f, uv.enabled ? uv.upX : 0.0f, uv.enabled ? uv.posX : 0.0f, 0.0f,
+                                    uv.enabled ? uv.rightY : 0.0f, uv.enabled ? uv.upY : 1.0f, uv.enabled ? uv.posY : 0.0f, 0.0f};
+                std::memcpy(second.numbers.data() + 20, rows, sizeof(rows));
+                if (!(second.key.program = gpuMeshProgram(part.skinned, false, layerTest, base.fog, true, plain)))
+                    return leaveGpuMesh(), no(7);
+                m_rigidSteps.push_back(second);
+            }
+            if (envTexture)
+            {
+                RigidStep shine = step;
+                shine.key.rows = part.skinned ? 88 : 16;
+                shine.key.bias = true;
+                shine.key.texture = envTexture;
+                shine.key.sampler = resolveMeshSampler(state, &env->sampler);
+                shine.key.source = shine.key.destination = GL_ONE;
+                float *const n = shine.numbers.data();
+                std::memset(n + 20, 0, 12u * sizeof(float));
+                intoPart(env->frameRight, 1.0f, n + 20);
+                n[23] = std::clamp(env->coefficient, 0.0f, 1.0f);
+                intoPart(env->frameUp, 1.0f, n + 24);
+                n[27] = env->frameBufferAlpha ? 1.0f : 0.0f;
+                if (!(shine.key.program = gpuMeshProgram(part.skinned, true, layerTest, base.fog, true)))
+                    return leaveGpuMesh(), no(7);
+                m_rigidSteps.push_back(shine);
+            }
+        }
+        leaveGpuMesh(); // a program was made
+        if (m_rigid.draws.empty())
+        {
+            flushScreenBatch(); // what was drawn before
+            if (!m_in3D)
+                apply3D();
+        }
+        // A layer lies on its part and hides nothing, so behind solid parts all layers can wait until the last of them is drawn:
+        // where another part came in front the depth test leaves it out. Behind anything else they come at once.
+        for (const RigidStep &step : m_rigidSteps)
+        {
+            if (step.layer)
+            {
+                putRigid(m_rigidLayers, step, state, step.solid && step.key.bias);
+                if (!step.solid)
+                    flushRigid();
+                continue;
+            }
+            ++(step.solid ? m_solidParts : m_otherParts);
+            if (!step.solid && !m_rigidLayers.draws.empty())
+                flushRigid();
+            putRigid(m_rigid, step, state, step.solid);
+        }
+        return true;
+    }
+    // One draw with its numbers. A part that bends is one or more, each with the bones it needs.
+    void putRigid(RigidList &list, const RigidStep &step, const MeshDrawState &state, bool free)
+    {
+        const auto numbers = [&](RigidDraw &draw, std::size_t rows) {
+            draw.numbers = static_cast<std::uint32_t>(list.numbers.size());
+            list.numbers.resize(draw.numbers + rows * 4u);
+            float *const out = list.numbers.data() + draw.numbers;
+            std::memcpy(out, step.numbers.data(), std::min<std::size_t>(rows, 16u) * 16u);
+            return out;
+        };
+        RigidDraw draw = step.draw;
+        if (!step.key.bent)
+        {
+            numbers(draw, step.key.rows);
+            list.add(step.key, draw, free);
+            return;
+        }
+        for (const GpuSkinPart &skin : step.part->gpuSkinParts)
+        {
+            float *out = numbers(draw, 88u) + 64;
+            for (const std::uint8_t bone : skin.paletteBones)
+            {
+                matrixRows(state.skinPalette[bone], out, 3);
+                out += 12;
+            }
+            draw.count = skin.indexCount;
+            draw.vertices = skin.vertexBuffer;
+            draw.indices = skin.indexBuffer;
+            draw.vertexPlace = static_cast<const std::uint8_t *>(skin.vertexPlace);
+            draw.indexPlace = static_cast<const std::uint8_t *>(skin.indexPlace);
+            list.add(step.key, draw, free);
+        }
+    }
+    void flushRigid()
+    {
+        if (m_rigid.draws.empty() && m_rigidLayers.draws.empty())
+            return;
+        const std::uint64_t start = resourceDiagEnabled() ? diagNowUs() : 0u;
+        ++m_rigidFlushes;
+        if (!m_in3D)
+            apply3D();
+        for (GLuint attribute = 0; attribute < 4u; ++attribute)
+            glEnableVertexAttribArray(attribute);
+        const RigidKey *last = nullptr;
+        for (RigidList *list : {&m_rigid, &m_rigidLayers})
+            for (const RigidRun &run : list->runs)
+            {
+                const RigidKey &key = run.key;
+                const auto changed = [&](auto RigidKey::*field) { return !last || !(last->*field == key.*field); };
+                if (changed(&RigidKey::program))
+                    glUseProgram(key.program->program);
+                if (key.fog && (changed(&RigidKey::program) || changed(&RigidKey::fogRows)))
+                    glUniform4fv(key.program->fog, 2, key.fogRows.data());
+                if (key.program->test >= 0 && (changed(&RigidKey::program) || changed(&RigidKey::reference)))
+                    glUniform1f(key.program->test, key.reference / 255.0f);
+                if (changed(&RigidKey::depthTest))
+                    glsCap(m_gl.depthTest, GL_DEPTH_TEST, key.depthTest);
+                if (changed(&RigidKey::depthWrite))
+                    glsDepthMask(key.depthWrite);
+                if (changed(&RigidKey::cull))
+                    glsCull(key.cull);
+                if (changed(&RigidKey::blend) || changed(&RigidKey::subtract) || changed(&RigidKey::source) || changed(&RigidKey::destination))
+                    glsBlend(key.blend, key.blend && key.subtract, key.source, key.destination);
+                if (changed(&RigidKey::bias))
+                {
+                    if (key.bias)
+                    {
+                        glEnable(GL_POLYGON_OFFSET_FILL);
+                        glPolygonOffset(0.0f, -2.0f);
+                    }
+                    else
+                        glDisable(GL_POLYGON_OFFSET_FILL);
+                }
+                if (changed(&RigidKey::texture) || changed(&RigidKey::sampler))
+                {
+                    glBindTexture(GL_TEXTURE_2D, key.texture);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, key.sampler.wrapS);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, key.sampler.wrapT);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, key.sampler.linear ? GL_LINEAR : GL_NEAREST);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, key.sampler.linear ? GL_LINEAR : GL_NEAREST);
+                }
+                const RigidDraw *const draws = list->draws.data() + run.first;
+                const auto at = [](std::size_t offset) { return reinterpret_cast<const void *>(offset); };
+                glBindBuffer(GL_ARRAY_BUFFER, draws->vertices);
+                glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, draws->indices);
+                if (changed(&RigidKey::bent))
+                    for (GLuint attribute = 4u; attribute < 6u; ++attribute)
+                        if (key.bent)
+                            glEnableVertexAttribArray(attribute);
+                        else
+                            glDisableVertexAttribArray(attribute);
+                if (key.bent)
+                {
+                    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(GpuSkinVertex), at(offsetof(GpuSkinVertex, position)));
+                    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(GpuSkinVertex), at(offsetof(GpuSkinVertex, uv)));
+                    glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(GpuSkinVertex), at(offsetof(GpuSkinVertex, color)));
+                    glVertexAttribPointer(3, 3, GL_FLOAT, GL_FALSE, sizeof(GpuSkinVertex), at(offsetof(GpuSkinVertex, normal)));
+                    glVertexAttribPointer(4, 4, GL_UNSIGNED_BYTE, GL_FALSE, sizeof(GpuSkinVertex), at(offsetof(GpuSkinVertex, bones)));
+                    glVertexAttribPointer(5, 4, GL_FLOAT, GL_FALSE, sizeof(GpuSkinVertex), at(offsetof(GpuSkinVertex, weights)));
+                }
+                else
+                {
+                    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(GpuRigidVertex), at(offsetof(GpuRigidVertex, position)));
+                    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(GpuRigidVertex), at(key.secondUv ? offsetof(GpuRigidVertex, uv1) : offsetof(GpuRigidVertex, uv)));
+                    glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(GpuRigidVertex), at(offsetof(GpuRigidVertex, color)));
+                    glVertexAttribPointer(3, 4, GL_SHORT, GL_TRUE, sizeof(GpuRigidVertex), at(offsetof(GpuRigidVertex, normal)));
+                }
+                last = &key;
+                m_rigidCommands.resize(run.count);
+                const RigidDraw *draw = draws;
+                for (std::uint32_t i = 0; i < run.count; ++i, draw = list->draws.data() + draw->next)
+                {
+                    vglMultiDrawCmd &command = m_rigidCommands[i];
+                    command = {};
+                    command.count = draw->count;
+                    // from the start of the bound index buffer, which is the first one's
+                    command.indices = reinterpret_cast<const void *>(reinterpret_cast<std::uintptr_t>(draw->indexPlace) - reinterpret_cast<std::uintptr_t>(draws[0].indexPlace));
+                    command.uniform_data = list->numbers.data() + draw->numbers;
+                    command.vertex_base = i == 0u ? nullptr : draw->vertexPlace;
+                }
+                vglMultiDrawElementsUniform4fv(GL_TRIANGLES, key.program->draw, key.rows, m_rigidCommands.data(), static_cast<GLsizei>(run.count), 65534u);
+                m_gpuMeshDraws += run.count;
+                m_rigidDraws += run.count;
+                ++m_rigidRuns;
+            }
+        m_rigid.clear();
+        m_rigidLayers.clear();
+        glDisable(GL_POLYGON_OFFSET_FILL);
+        glBlendEquation(GL_FUNC_ADD);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        meshEpilogue();
+        m_gpuMeshUsed = 0u;
+        if (start)
+            m_rigidUs += diagNowUs() - start;
+    }
+
+    GLuint m_gpuMeshVertex[5]{}, m_gpuMeshFragment[10]{}, m_whiteTexture = 0, m_gpuMeshUsed = 0;
+    bool m_gpuMeshVertexTried[5]{}, m_gpuMeshFragmentTried[10]{};
+    GpuMeshProgram m_gpuMeshPrograms[100]{};
+    std::uint32_t m_gpuMeshDraws = 0, m_gpuMeshNot[8]{}; // since the last report
+
+    // The buffer with the colours of this draw, 0: the part takes the usual way (all of it in vertexBuffer).
+    GLuint drawColors(DrawPart &part, const Matrix4 &model, const MeshDrawState &state, const std::array<std::uint8_t, 4> &color,
+                      const MeshDrawState::UvTransform &uvTransform)
+    {
+        static const bool on = [] { const char *v = std::getenv("P3FES_COLOR_STREAMS"); return !v || *v != '0'; }();
+        if (!on || m_gl.on || part.skinned || !part.lighting || !state.lightingEnabled || uvTransform.enabled ||
+            !part.staticVertexCache.valid || part.staticVertexCache.uvTransform.enabled ||
+            part.gpuVertices.size() != part.sourceVertices.size() ||
+            (part.materialIndex < state.materialDualPasses.size() && state.materialDualPasses[part.materialIndex].enabled) ||
+            (part.materialIndex < state.materialEnvPasses.size() && state.materialEnvPasses[part.materialIndex].enabled))
+            return 0u;
+        const auto fits = [&](const detail::StaticVertexCacheKey &key) {
+            return key.materialColor == color && detail::StaticVertexCacheKey::sameDirections(key.model, model) &&
+                   key.mismatch(model, part.material, color, part.lighting, part.hasPrelight, state, uvTransform) == 0u;
+        };
+        if (part.colors.empty() && fits(part.staticVertexCache))
+            return 0u; // it has not moved yet
+        constexpr std::size_t kMost = 24u;
+        DrawPart::Colors *oldest = nullptr;
+        for (DrawPart::Colors &colors : part.colors)
+        {
+            if (fits(colors.key))
+            {
+                colors.usedFrame = m_instanceFrame;
+                ++m_colorsKept;
+                return colors.buffer;
+            }
+            if (colors.usedFrame != m_instanceFrame && (!oldest || colors.usedFrame < oldest->usedFrame))
+                oldest = &colors;
+        }
+        const std::uint64_t start = resourceDiagEnabled() ? diagNowUs() : 0u;
+        detail::RegenContext context;
+        if (!meshFastRegenEnabled() || !detail::prepareRegenContext(context, model, state.skinPalette, part.material, color, part.lighting,
+                                                                    part.hasPrelight, state, uvTransform))
+            return 0u;
+        if (part.lit.empty())
+            detail::litVertices(part.sourceVertices.data(), part.sourceVertices.size(), part.lit);
+        detail::litColors(context, part.lit, m_colors);
+        const std::uint64_t made = start ? diagNowUs() : 0u;
+        const GLsizei bytes = static_cast<GLsizei>(part.lit.size() * 4u);
+        if (!oldest && part.colors.size() >= kMost)
+            oldest = &part.colors.front(); // vitaGL gives the draw under way its own copy
+        if (!oldest)
+        {
+            oldest = &part.colors.emplace_back();
+            glGenBuffers(1, &oldest->buffer);
+            glBindBuffer(GL_ARRAY_BUFFER, oldest->buffer);
+            glBufferData(GL_ARRAY_BUFFER, bytes, m_colors.data(), GL_STATIC_DRAW);
+        }
+        else
+        {
+            glBindBuffer(GL_ARRAY_BUFFER, oldest->buffer);
+            glBufferSubData(GL_ARRAY_BUFFER, 0, bytes, m_colors.data());
+        }
+        oldest->usedFrame = m_instanceFrame;
+        oldest->key.capture(model, part.material, color, part.lighting, part.hasPrelight, state, uvTransform);
+        ++m_colorsMade;
+        if (start)
+        {
+            MeshTiming &t = m_target ? m_meshTimingTarget : m_meshTiming;
+            const std::uint64_t now = diagNowUs();
+            t.regenUs += now - start;
+            t.computeUs += made - start;
+            t.regenVerts += static_cast<std::uint32_t>(part.lit.size());
+            ++t.regenStaticParts;
+            t.regenStaticVerts += static_cast<std::uint32_t>(part.lit.size());
+        }
+        return oldest->buffer;
+    }
+    std::vector<std::uint32_t> m_colors;
+    std::uint32_t m_colorsMade = 0, m_colorsKept = 0; // since the last report
+
     void drawMeshImpl(MeshId id, const Matrix4 &model, const MeshDrawState &state)
     {
+        if (m_copies.active)
+        {
+            if (id == m_copies.id && addCopy(model, state))
+                return;
+            flushCopies();
+        }
+        if (recordRigid(id, model, state))
+            return;
         PhaseClock phase;
         if (meshPhasesEnabled() && resourceDiagEnabled())
         {
@@ -1341,6 +2563,7 @@ public:
         glMultMatrixf(model.data());
         glsClient(m_gl.vtxArr, GL_VERTEX_ARRAY, true);
         phase.lap(0);
+        bool alphaOff = false;
         for (DrawPart &part : found->second)
         {
             if (m_gl.on)
@@ -1356,9 +2579,31 @@ public:
                 }
                 meshState();
             }
-            if (meshInstancesEnabled() && !part.skinned && part.staticVertexCache.valid &&
+            const auto &color = part.materialIndex < state.materialColors.size()
+                ? state.materialColors[part.materialIndex]
+                : part.color;
+            static const MeshDrawState::UvTransform defaultUvTransform{};
+            const MeshDrawState::UvTransform &currentUvTransform = part.materialIndex < state.materialUvTransforms.size()
+                ? state.materialUvTransforms[part.materialIndex]
+                : defaultUvTransform;
+            const MeshDrawState::BlendState *blend = part.materialIndex < state.materialBlends.size()
+                ? &state.materialBlends[part.materialIndex]
+                : nullptr;
+            // subtract: Cd - Cs * As; alpha keeps As. The equation is put back to ADD by the next part / pass.
+            const auto &partTextureName = part.materialIndex < state.materialTextures.size()
+                ? state.materialTextures[part.materialIndex] : part.textureName;
+            const auto partTexture = partTextureName.empty() ? m_textures.end() : m_textures.find(textureKey(partTextureName));
+            const bool solid = solidPart(part, state, blend, color[3], partTexture == m_textures.end() ? 0u : partTexture->second);
+            ++(solid ? m_solidParts : m_otherParts);
+            leaveGpuMesh();
+            const GLuint colorBuffer = drawColors(part, model, state, color, currentUvTransform);
+            // Copies of a part share the vertices as long as they come out the same (an environment layer never does).
+            if (colorBuffer == 0u && meshInstancesEnabled() && !part.skinned && part.staticVertexCache.valid &&
                 part.staticVertexCache.model != model &&
-                part.gpuVertices.size() == part.sourceVertices.size())
+                part.gpuVertices.size() == part.sourceVertices.size() &&
+                (!state.materialEnvPasses.empty() ||
+                 part.staticVertexCache.mismatch(model, part.material, color, part.lighting, part.hasPrelight, state,
+                                                 currentUvTransform) != 0u))
             {
                 constexpr std::size_t kMaxInstances = 24u;
                 DrawPart::Instance *hit = nullptr, *oldest = nullptr;
@@ -1395,19 +2640,19 @@ public:
                     std::swap(part.vertexBuffer, hit->vertexBuffer);
                     std::swap(part.staticVertexCache, hit->key);
                     std::swap(part.slotUsedFrame, hit->usedFrame);
+                    std::swap(part.layers, hit->layers);
                 }
             }
-            part.slotUsedFrame = m_instanceFrame;
+            if (colorBuffer == 0u)
+                part.slotUsedFrame = m_instanceFrame;
             glsBindArray(part.vertexBuffer);
             glsBindElements(part.indexBuffer);
-            const auto &color = part.materialIndex < state.materialColors.size()
-                ? state.materialColors[part.materialIndex]
-                : part.color;
-            const MeshDrawState::BlendState *blend = part.materialIndex < state.materialBlends.size()
-                ? &state.materialBlends[part.materialIndex]
-                : nullptr;
-            // subtract: Cd - Cs * As; alpha keeps As. The equation is put back to ADD by the next part / pass.
-            if (!state.blendEnabled)
+            if (solid)
+                glsAlpha({});
+            else if (alphaOff && !m_gl.on && !alphaTestFbOnly(state.alphaTest))
+                glsAlpha(state.alphaTest);
+            alphaOff = solid;
+            if (!state.blendEnabled || solid)
                 glsBlend(false, false, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
             else if (blend && blend->enabled)
                 glsBlend(true, blend->subtract, rwBlendFactor(blend->src), rwBlendFactor(blend->dst));
@@ -1417,9 +2662,7 @@ public:
 
             if (m_gpuSkinEnabled && part.skinned)
             {
-                const auto &gpuTextureName = part.materialIndex < state.materialTextures.size()
-                    ? state.materialTextures[part.materialIndex] : part.textureName;
-                const auto gpuTexture = gpuTextureName.empty() ? m_textures.end() : m_textures.find(textureKey(gpuTextureName));
+                const auto gpuTexture = partTexture;
                 const MeshDrawState::DualPass *gpuDual = part.materialIndex < state.materialDualPasses.size()
                     ? &state.materialDualPasses[part.materialIndex] : nullptr;
                 const MeshDrawState::EnvPass *gpuEnv = part.materialIndex < state.materialEnvPasses.size()
@@ -1453,7 +2696,7 @@ public:
                     phase.skip();
                     drawGpuSkinPart(part, model, state, color,
                                     gpuTexture == m_textures.end() ? 0u : gpuTexture->second,
-                                    sampler);
+                                    sampler, solid);
                     if (m_gl.on)
                     {
                         // the skin path sets its own program, arrays, texture and blend state
@@ -1466,24 +2709,43 @@ public:
                     continue;
                 }
             }
-            if (part.gpuVertices.size() == part.sourceVertices.size())
+            const bool ownVertices = colorBuffer == 0u && part.gpuVertices.size() == part.sourceVertices.size();
+            const MeshDrawState::DualPass *dual = part.materialIndex < state.materialDualPasses.size()
+                ? &state.materialDualPasses[part.materialIndex]
+                : nullptr;
+            const auto dualTexture = dual && dual->enabled && !dual->textureName.empty() && ownVertices
+                ? m_textures.find(textureKey(dual->textureName)) : m_textures.end();
+            const MeshDrawState::EnvPass *env = part.materialIndex < state.materialEnvPasses.size()
+                ? &state.materialEnvPasses[part.materialIndex]
+                : nullptr;
+            const auto envTexture = env && env->enabled && part.hasNormals && !env->textureName.empty() && ownVertices
+                ? m_textures.find(textureKey(env->textureName)) : m_textures.end();
+            const auto dualCurrent = [&] {
+                const DrawPart::LayerCopy &copy = part.layers.dual;
+                return copy.bake != 0u && copy.bake == part.layers.bake &&
+                       detail::StaticVertexCacheKey::equal(copy.uvTransform, dual->uvTransform);
+            };
+            const auto envCurrent = [&] {
+                const DrawPart::LayerCopy &copy = part.layers.env;
+                return copy.bake != 0u && copy.bake == part.layers.bake && copy.model == model &&
+                       copy.frameRight == env->frameRight && copy.frameUp == env->frameUp &&
+                       copy.coefficient == env->coefficient && copy.frameBufferAlpha == env->frameBufferAlpha;
+            };
+            if (ownVertices)
             {
-                const MeshDrawState::UvTransform *uvTransform =
-                    part.materialIndex < state.materialUvTransforms.size()
-                        ? &state.materialUvTransforms[part.materialIndex]
-                        : nullptr;
-                const MeshDrawState::UvTransform defaultUvTransform{};
-                const MeshDrawState::UvTransform &currentUvTransform =
-                    uvTransform ? *uvTransform : defaultUvTransform;
                 const std::vector<std::uint8_t> *skinBones = part.skinned ? &part.usedBones : nullptr;
                 const std::vector<Matrix4> *skinPalette = part.skinned ? &state.skinPalette : nullptr;
                 const bool diag = resourceDiagEnabled();
                 const unsigned mismatchReasons = part.staticVertexCache.mismatch(
                     model, part.material, color, part.lighting, part.hasPrelight, state, currentUvTransform,
                     skinBones, skinPalette);
-                const bool regenerateVertices = meshReuseEnabled()
+                const bool uploadVertices = meshReuseEnabled()
                     ? !detail::canReuseVertexData(mismatchReasons == 0u)
                     : !detail::canReuseStaticVertexData(part.skinned, mismatchReasons == 0u);
+                // A layer to be made anew starts from gpuVertices, which may hold another copy's bake.
+                const bool regenerateVertices = uploadVertices ||
+                    (part.cpuBake != part.layers.bake &&
+                     ((dualTexture != m_textures.end() && !dualCurrent()) || (envTexture != m_textures.end() && !envCurrent())));
                 if (diag)
                 {
                     MeshTiming &mt = m_target ? m_meshTimingTarget : m_meshTiming;
@@ -1584,20 +2846,28 @@ public:
                     }
                     if (diag)
                         computeEnd = diagNowUs();
-                    glBufferSubData(GL_ARRAY_BUFFER, 0,
-                                    static_cast<GLsizei>(part.gpuVertices.size() * sizeof(GpuVertex)),
-                                    part.gpuVertices.data());
-                    part.staticVertexCache.capture(model, part.material, color, part.lighting,
-                                                   part.hasPrelight, state, currentUvTransform,
-                                                   skinBones, skinPalette);
+                    if (uploadVertices || part.layers.bake == 0u)
+                    {
+                        glBufferSubData(GL_ARRAY_BUFFER, 0,
+                                        static_cast<GLsizei>(part.gpuVertices.size() * sizeof(GpuVertex)),
+                                        part.gpuVertices.data());
+                        part.staticVertexCache.capture(model, part.material, color, part.lighting,
+                                                       part.hasPrelight, state, currentUvTransform,
+                                                       skinBones, skinPalette);
+                        part.layers.bake = ++m_bakes;
+                    }
+                    part.cpuBake = part.layers.bake;
                 }
             }
             phase.lap(2);
             glsClient(m_gl.colArr, GL_COLOR_ARRAY, true);
-            const auto &textureName = part.materialIndex < state.materialTextures.size()
-                ? state.materialTextures[part.materialIndex] : part.textureName;
-            auto texture = textureName.empty() ? m_textures.end() : m_textures.find(textureKey(textureName));
+            const auto texture = partTexture;
             glsPointers(part.vertexBuffer, texture != m_textures.end());
+            if (colorBuffer != 0u)
+            {
+                glBindBuffer(GL_ARRAY_BUFFER, colorBuffer);
+                glColorPointer(4, GL_UNSIGNED_BYTE, 4, nullptr);
+            }
             if (texture != m_textures.end())
             {
                 const MeshDrawState::SamplerState *sampler = part.materialIndex < state.materialSamplers.size()
@@ -1607,9 +2877,9 @@ public:
             else
                 glsTexture(0u, ResolvedSampler{});
             // FB_ONLY alpha test (see lighting.h): unskinned parts are drawn twice, skinned ones once.
-            const bool alphaTwoPass = alphaTestFbOnly(state.alphaTest) && !part.skinned &&
+            const bool alphaTwoPass = alphaTestFbOnly(state.alphaTest) && !part.skinned && !solid &&
                                       alphaTestFailPass(state.alphaTest).function != 0u;
-            if (alphaTestFbOnly(state.alphaTest))
+            if (alphaTestFbOnly(state.alphaTest) && !solid)
                 glsAlpha(alphaTwoPass ? alphaTestPassOne(state.alphaTest) : alphaTestSinglePass(state.alphaTest));
             phase.lap(3);
             glDrawElements(GL_TRIANGLES, part.indexCount, GL_UNSIGNED_SHORT, nullptr);
@@ -1626,16 +2896,21 @@ public:
             }
             phase.lap(4);
 
-            const MeshDrawState::DualPass *dual = part.materialIndex < state.materialDualPasses.size()
-                ? &state.materialDualPasses[part.materialIndex]
-                : nullptr;
-            if (dual && dual->enabled && !dual->textureName.empty())
+            if (solid && (dualTexture != m_textures.end() || envTexture != m_textures.end()))
             {
-                const auto dualTexture = m_textures.find(textureKey(dual->textureName));
-                if (dualTexture != m_textures.end())
+                // the layers are drawn with the test of the mesh
+                const bool twice = alphaTestFbOnly(state.alphaTest) && !part.skinned && alphaTestFailPass(state.alphaTest).function != 0u;
+                glsAlpha(!alphaTestFbOnly(state.alphaTest) ? state.alphaTest : twice ? alphaTestPassOne(state.alphaTest) : alphaTestSinglePass(state.alphaTest));
+                alphaOff = false;
+            }
+            if (dualTexture != m_textures.end())
+            {
+                if (m_gl.on) { m_gl.unknown(); m_samplerCache.clear(); }
+                applyMeshSampler(dualTexture->second, state, &dual->sampler);
+                DrawPart::LayerCopy &copy = part.layers.dual;
+                if (!dualCurrent())
                 {
-                    if (m_gl.on) { m_gl.unknown(); m_samplerCache.clear(); }
-                    applyMeshSampler(dualTexture->second, state, &dual->sampler);
+                    m_layerVertices = part.gpuVertices;
                     for (std::size_t i = 0; i < part.sourceVertices.size(); ++i)
                     {
                         // Second texture coordinate set, carried in weights (see decodeNativeMesh).
@@ -1644,66 +2919,57 @@ public:
                         const std::array<float, 2> dualBase = hasUv1
                             ? std::array<float, 2>{dualSource.weights[0], dualSource.weights[1]} : dualSource.texCoord;
                         const auto uv = transformTexCoord(dualBase, dual->uvTransform);
-                        part.gpuVertices[i].uv[0] = uv[0];
-                        part.gpuVertices[i].uv[1] = uv[1];
+                        m_layerVertices[i].uv[0] = uv[0];
+                        m_layerVertices[i].uv[1] = uv[1];
                     }
-                    glBufferSubData(GL_ARRAY_BUFFER, 0,
-                                    static_cast<GLsizei>(part.gpuVertices.size() * sizeof(GpuVertex)),
-                                    part.gpuVertices.data());
-                    part.staticVertexCache.invalidate();
-                    glEnable(GL_TEXTURE_2D);
-                    glBindTexture(GL_TEXTURE_2D, dualTexture->second);
-                    glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-                    glTexCoordPointer(2, GL_FLOAT, sizeof(GpuVertex), reinterpret_cast<const void *>(offsetof(GpuVertex, uv)));
-                    glEnable(GL_BLEND);
-                    glBlendEquation(GL_FUNC_ADD);
-                    glBlendFunc(rwBlendFactor(dual->srcBlend), rwBlendFactor(dual->dstBlend));
-                    glDrawElements(GL_TRIANGLES, part.indexCount, GL_UNSIGNED_SHORT, nullptr);
-                    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                    uploadLayer(copy, part.layers.bake);
+                    copy.uvTransform = dual->uvTransform;
                 }
+                bindLayer(copy, dualTexture->second);
+                glEnable(GL_BLEND);
+                glBlendEquation(GL_FUNC_ADD);
+                glBlendFunc(rwBlendFactor(dual->srcBlend), rwBlendFactor(dual->dstBlend));
+                glDrawElements(GL_TRIANGLES, part.indexCount, GL_UNSIGNED_SHORT, nullptr);
+                glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
             }
 
-            const MeshDrawState::EnvPass *env = part.materialIndex < state.materialEnvPasses.size()
-                ? &state.materialEnvPasses[part.materialIndex]
-                : nullptr;
-            if (env && env->enabled && part.hasNormals && !env->textureName.empty())
+            if (envTexture != m_textures.end())
             {
-                const auto envTexture = m_textures.find(textureKey(env->textureName));
-                if (envTexture != m_textures.end())
+                if (m_gl.on) { m_gl.unknown(); m_samplerCache.clear(); }
+                applyMeshSampler(envTexture->second, state, &env->sampler);
+                DrawPart::LayerCopy &copy = part.layers.env;
+                if (!envCurrent())
                 {
-                    if (m_gl.on) { m_gl.unknown(); m_samplerCache.clear(); }
-                    applyMeshSampler(envTexture->second, state, &env->sampler);
+                    m_layerVertices = part.gpuVertices;
                     const float coefficient = std::clamp(env->coefficient, 0.0f, 1.0f);
                     for (std::size_t i = 0; i < part.sourceVertices.size(); ++i)
                     {
                         const Vertex posed = part.skinned ? poseSkinVertex(part.sourceVertices[i], state.skinPalette)
                                                           : part.sourceVertices[i];
                         const auto uv = environmentTexCoord(posed, model, *env);
-                        part.gpuVertices[i].uv[0] = uv[0];
-                        part.gpuVertices[i].uv[1] = uv[1];
-                        const float alpha = env->frameBufferAlpha
-                            ? static_cast<float>(part.gpuVertices[i].color[3]) / 255.0f
-                            : 1.0f;
+                        GpuVertex &out = m_layerVertices[i];
+                        out.uv[0] = uv[0];
+                        out.uv[1] = uv[1];
+                        const float alpha = env->frameBufferAlpha ? static_cast<float>(out.color[3]) / 255.0f : 1.0f;
                         const auto level = static_cast<std::uint8_t>(std::lround(255.0f * coefficient * alpha));
-                        part.gpuVertices[i].color[0] = level;
-                        part.gpuVertices[i].color[1] = level;
-                        part.gpuVertices[i].color[2] = level;
-                        part.gpuVertices[i].color[3] = 255u;
+                        out.color[0] = level;
+                        out.color[1] = level;
+                        out.color[2] = level;
+                        out.color[3] = 255u;
                     }
-                    glBufferSubData(GL_ARRAY_BUFFER, 0,
-                                    static_cast<GLsizei>(part.gpuVertices.size() * sizeof(GpuVertex)),
-                                    part.gpuVertices.data());
-                    part.staticVertexCache.invalidate();
-                    glEnable(GL_TEXTURE_2D);
-                    glBindTexture(GL_TEXTURE_2D, envTexture->second);
-                    glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-                    glTexCoordPointer(2, GL_FLOAT, sizeof(GpuVertex), reinterpret_cast<const void *>(offsetof(GpuVertex, uv)));
-                    glEnable(GL_BLEND);
-                    glBlendEquation(GL_FUNC_ADD);
-                    glBlendFunc(GL_ONE, GL_ONE);
-                    glDrawElements(GL_TRIANGLES, part.indexCount, GL_UNSIGNED_SHORT, nullptr);
-                    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                    uploadLayer(copy, part.layers.bake);
+                    copy.model = model;
+                    copy.frameRight = env->frameRight;
+                    copy.frameUp = env->frameUp;
+                    copy.coefficient = env->coefficient;
+                    copy.frameBufferAlpha = env->frameBufferAlpha;
                 }
+                bindLayer(copy, envTexture->second);
+                glEnable(GL_BLEND);
+                glBlendEquation(GL_FUNC_ADD);
+                glBlendFunc(GL_ONE, GL_ONE);
+                glDrawElements(GL_TRIANGLES, part.indexCount, GL_UNSIGNED_SHORT, nullptr);
+                glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
             }
             if (!m_gl.on)
             {
@@ -1720,6 +2986,15 @@ public:
             phase.lap(6);
             return;
         }
+        glPopMatrix();
+        leaveGpuMesh();
+        meshEpilogue();
+        phase.lap(6);
+    }
+
+    // The state every other drawer starts from (without the state cache of P3FES_MESH_GLCACHE).
+    void meshEpilogue()
+    {
         glDisableClientState(GL_TEXTURE_COORD_ARRAY);
         glDisableClientState(GL_COLOR_ARRAY);
         glColor4ub(255u, 255u, 255u, 255u);
@@ -1730,15 +3005,46 @@ public:
         glUseProgram(0);
         for (GLuint attribute = 0; attribute < 6u; ++attribute)
             glDisableVertexAttribArray(attribute);
-        glPopMatrix();
         glDisable(GL_ALPHA_TEST);
         glDisable(GL_FOG);
         glShadeModel(GL_SMOOTH);
         glEnable(GL_DEPTH_TEST);
         glDepthMask(GL_TRUE);
         glDisable(GL_CULL_FACE);
-        phase.lap(6);
     }
+
+    // m_layerVertices into the copy's own buffer.
+    void uploadLayer(DrawPart::LayerCopy &copy, std::uint64_t bake)
+    {
+        const auto bytes = static_cast<GLsizei>(m_layerVertices.size() * sizeof(GpuVertex));
+        if (copy.vertexBuffer == 0u)
+        {
+            glGenBuffers(1, &copy.vertexBuffer);
+            glBindBuffer(GL_ARRAY_BUFFER, copy.vertexBuffer);
+            glBufferData(GL_ARRAY_BUFFER, bytes, m_layerVertices.data(), GL_STATIC_DRAW);
+        }
+        else
+        {
+            glBindBuffer(GL_ARRAY_BUFFER, copy.vertexBuffer);
+            glBufferSubData(GL_ARRAY_BUFFER, 0, bytes, m_layerVertices.data());
+        }
+        copy.bake = bake;
+        ++m_layerUploads;
+    }
+    void bindLayer(const DrawPart::LayerCopy &copy, GLuint texture)
+    {
+        glBindBuffer(GL_ARRAY_BUFFER, copy.vertexBuffer);
+        glVertexPointer(3, GL_FLOAT, sizeof(GpuVertex), reinterpret_cast<const void *>(offsetof(GpuVertex, position)));
+        glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(GpuVertex), reinterpret_cast<const void *>(offsetof(GpuVertex, color)));
+        glEnable(GL_TEXTURE_2D);
+        glBindTexture(GL_TEXTURE_2D, texture);
+        glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+        glTexCoordPointer(2, GL_FLOAT, sizeof(GpuVertex), reinterpret_cast<const void *>(offsetof(GpuVertex, uv)));
+        ++m_layerDraws;
+    }
+    std::vector<GpuVertex> m_layerVertices;
+    std::uint64_t m_bakes = 0;
+    std::uint32_t m_layerUploads = 0, m_layerDraws = 0;
 
     void drawWorldLines(const std::vector<Vertex> &vertices, const Matrix4 &model,
                         std::string_view textureName, const MeshDrawState &state) override
@@ -1850,6 +3156,9 @@ public:
             drawScreenPrimitive(vertices, sourceWidth, sourceHeight, textureName, state, GL_TRIANGLES);
             return;
         }
+        // the haze goes with the haze, everything else first waits for what was taken before
+        if (offerVeil(vertices, sourceWidth, sourceHeight, textureName, state))
+            return;
         submitScreenTriangles(vertices, sourceWidth, sourceHeight, textureName, state);
     }
 
@@ -1922,27 +3231,116 @@ public:
         const double sn = std::max<double>(t.submits, 1.0);
         char line[500];
         std::snprintf(line, sizeof line,
-                      "[native-screen] batch=%d atlas=%d gl-calls: submits=%u draws=%u gl-draws=%u verts/draw=%.1f | per gl call us: total=%.1f state=%.1f texture=%.1f blend=%.1f matrix=%.1f arrays=%.1f gldraw=%.1f restore=%.1f | submit=%.2f us each\n",
+                      "[native-screen] batch=%d atlas=%d gl-calls: submits=%u draws=%u gl-draws=%u verts/draw=%.1f | per gl call us: total=%.1f state=%.1f texture=%.1f blend=%.1f matrix=%.1f arrays=%.1f gldraw=%.1f restore=%.1f | submit=%.2f us each | atlas writes=%u us=%llu\n",
                       detail::screenBatchEnabled() ? 1 : 0, detail::screenAtlasEnabled() ? 1 : 0,
                       t.submits, t.draws, t.glDraws, t.vertices / n,
                       (t.us[0] + t.us[1] + t.us[2] + t.us[3] + t.us[4] + t.us[5] + t.us[6]) / n,
                       t.us[0] / n, t.us[1] / n, t.us[2] / n, t.us[3] / n, t.us[4] / n, t.us[5] / n, t.us[6] / n,
-                      t.submitUs / sn);
+                      t.submitUs / sn, m_atlasWrites, static_cast<unsigned long long>(m_atlasWriteUs));
+        m_atlasWrites = 0;
+        m_atlasWriteUs = 0;
         m_screenTiming = {};
-        return std::string(meshLine) + line;
+        char layerLine[256];
+        std::snprintf(layerLine, sizeof layerLine, "[native-layers] second layers drawn=%u made anew=%u | parts solid=%u others=%u | veils=%u in %u draws %u us | colours made=%u kept=%u | whole on the GPU=%u\n", m_layerDraws, m_layerUploads, m_solidParts, m_otherParts,
+                      m_veilSprites, m_veilDraws, static_cast<unsigned>(m_veilUs), m_colorsMade, m_colorsKept, m_gpuMeshDraws);
+        m_gpuMeshDraws = 0u;
+        char whyLine[512];
+        std::snprintf(whyLine, sizeof whyLine, "[native-gpu-mesh] not: first draws or unlit=%u flat/local lights=%u test keeps colour=%u other test=%u stretched=%u bones=%u weights=%u program=%u | batches: draws=%u in %u calls %llu us, new ones: solid=%u after solid=%u texture=%u shader=%u blend=%u else=%u | solid: apart=%u settings=%u picture=%u | sent off %u times\n",
+                      m_gpuMeshNot[0], m_gpuMeshNot[1], m_gpuMeshNot[2], m_gpuMeshNot[3], m_gpuMeshNot[4], m_gpuMeshNot[5], m_gpuMeshNot[6], m_gpuMeshNot[7], m_rigidDraws, m_rigidRuns,
+                      static_cast<unsigned long long>(m_rigidUs), m_rigid.breaks[0], m_rigid.breaks[1], m_rigid.breaks[2], m_rigid.breaks[3], m_rigid.breaks[4], m_rigid.breaks[5],
+                      m_rigid.solids[0], m_rigid.solids[1], m_rigid.solids[2], m_rigidFlushes);
+        m_rigidFlushes = 0u;
+        for (std::uint32_t &n : m_rigid.solids)
+            n = 0u;
+        for (std::uint32_t &n : m_rigid.breaks)
+            n = 0u;
+        m_rigidDraws = m_rigidRuns = 0u;
+        m_rigidUs = 0u;
+        for (std::uint32_t &n : m_gpuMeshNot)
+            n = 0u;
+        m_colorsMade = m_colorsKept = 0u;
+        m_veilSprites = m_veilDraws = 0u;
+        m_veilUs = 0u;
+        m_layerDraws = m_layerUploads = m_solidParts = m_otherParts = 0u;
+        return std::string(meshLine) + line + layerLine + whyLine;
     }
 
     void endFrame() override
     {
         flushScreenBatch();
         glDisable(GL_DEPTH_TEST);
+        for (const Overlay overlay : {g_titleNote.load(std::memory_order_acquire), g_configNote.load(std::memory_order_acquire), g_overlay.load(std::memory_order_acquire)})
+            if (overlay)
+            drawOverlay(overlay);
+        const std::uint64_t swapUs = gpuTimeStart();
         EndDrawing();
+        gpuTimeEnd(swapUs);
         m_in3D = false;
         if (m_gpuSkinEnabled && resourceDiagEnabled() && ++m_gpuSkinReportFrames % 120u == 0u)
             reportSkinStats();
     }
 
 private:
+    // P3FES_GPU_TIME=1: the GPU's time for one picture in 60. The picture before it is waited for, so the GPU is idle when
+    // the measured one is handed over (vitaGL sends a scene when it ends). Texture targets drawn earlier in the frame
+    // count only if they are still running then.
+    std::uint64_t gpuTimeStart()
+    {
+        static const bool on = [] { const char *v = std::getenv("P3FES_GPU_TIME"); return v && *v == '1'; }();
+        if (!on || !g_ps2Measuring.load(std::memory_order_relaxed) || ++m_gpuTimeFrame % 60u != 0u)
+            return 0u;
+        return gpuClockUs();
+    }
+    void gpuTimeEnd(std::uint64_t swapUs)
+    {
+        if (m_gpuTimeFrame % 60u == 59u && g_ps2Measuring.load(std::memory_order_relaxed))
+        {
+            std::lock_guard<std::recursive_mutex> lock(ps2xVitaGlMutex());
+            glFinish();
+        }
+        if (swapUs == 0u)
+            return;
+        {
+            std::lock_guard<std::recursive_mutex> lock(ps2xVitaGlMutex());
+            glFinish();
+        }
+        std::fprintf(stderr, "[native-gpu] picture %u: %.1f ms\n", static_cast<unsigned>(m_gpuTimeFrame), static_cast<double>(gpuClockUs() - swapUs) / 1000.0);
+    }
+    static std::uint64_t gpuClockUs()
+    {
+        return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+    }
+    std::uint32_t m_gpuTimeFrame = 0;
+
+    // The state the raylib calls expect. beginFrame sets the renderer's own again.
+    void drawOverlay(Overlay overlay)
+    {
+        leaveMesh();
+        const int width = std::max(GetScreenWidth(), 1), height = std::max(GetScreenHeight(), 1);
+        glUseProgram(0);
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+        glDisableClientState(GL_COLOR_ARRAY);
+        glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+        glViewport(0, 0, width, height);
+        glDisable(GL_SCISSOR_TEST);
+        glDisable(GL_CULL_FACE);
+        glDisable(GL_ALPHA_TEST);
+        glDisable(GL_FOG);
+        glDepthMask(GL_FALSE);
+        glEnable(GL_BLEND);
+        glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
+        glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ZERO);
+        glMatrixMode(GL_PROJECTION);
+        glLoadIdentity();
+        glOrthof(0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, -1.0f, 1.0f);
+        glMatrixMode(GL_MODELVIEW);
+        glLoadIdentity();
+        overlay(width, height);
+        glColor4ub(255u, 255u, 255u, 255u);
+        glDepthMask(GL_TRUE);
+    }
+
     void reportSkinStats() const
     {
         if (resourceDiagEnabled() && m_gpuSkinEnabled)
@@ -2003,8 +3401,9 @@ private:
 
     void drawGpuSkinPart(DrawPart &part, const Matrix4 &model, const MeshDrawState &state,
                          const std::array<std::uint8_t, 4> &materialColor, GLuint texture,
-                         const MeshDrawState::SamplerState *sampler)
+                         const MeshDrawState::SamplerState *sampler, bool solid)
     {
+        const SkinProgram &skin = solid && texture && m_skinSolidProgram.program ? m_skinSolidProgram : m_skinProgram;
         const MeshDrawState::UvTransform *uvTransform = part.materialIndex < state.materialUvTransforms.size()
             ? &state.materialUvTransforms[part.materialIndex] : nullptr;
         const MeshDrawState::UvTransform defaultUv{};
@@ -2062,31 +3461,34 @@ private:
         glDisableClientState(GL_TEXTURE_COORD_ARRAY);
         glDisable(GL_ALPHA_TEST);
         glDisable(GL_FOG);
-        glUseProgram(m_skinProgram.program);
-        glUniform4fv(m_skinProgram.mvp, 4, mvpRows.data());
-        glUniform4fv(m_skinProgram.modelRows, 3, modelRows.data());
-        glUniform4fv(m_skinProgram.uvRows, 2, uvRows);
-        glUniform4fv(m_skinProgram.materialColor, 1, material);
-        glUniform4fv(m_skinProgram.materialTerms, 1, terms);
-        glUniform4fv(m_skinProgram.ambient, 1, ambient);
-        glUniform1i(m_skinProgram.directionalCount,
+        glUseProgram(skin.program);
+        glUniform4fv(skin.mvp, 4, mvpRows.data());
+        glUniform4fv(skin.modelRows, 3, modelRows.data());
+        glUniform4fv(skin.uvRows, 2, uvRows);
+        glUniform4fv(skin.materialColor, 1, material);
+        glUniform4fv(skin.materialTerms, 1, terms);
+        glUniform4fv(skin.ambient, 1, ambient);
+        glUniform1i(skin.directionalCount,
                     useLighting ? static_cast<GLint>(state.directionalLights.size()) : -1);
-        glUniform4fv(m_skinProgram.directionalDirections, 4, dirDirections);
-        glUniform4fv(m_skinProgram.directionalColors, 4, dirColors);
-        glUniform1i(m_skinProgram.localCount,
+        glUniform4fv(skin.directionalDirections, 4, dirDirections);
+        glUniform4fv(skin.directionalColors, 4, dirColors);
+        glUniform1i(skin.localCount,
                     useLighting ? static_cast<GLint>(state.localLights.size()) : 0);
-        glUniform4fv(m_skinProgram.localPositions, 4, localPositions);
-        glUniform4fv(m_skinProgram.localDirections, 4, localDirections);
-        glUniform4fv(m_skinProgram.localCones, 4, localCones);
-        glUniform4fv(m_skinProgram.localColors, 4, localColors);
-        glUniform1i(m_skinProgram.sampler, 0);
-        glUniform1i(m_skinProgram.useTexture, texture ? 1 : 0);
-        glUniform1i(m_skinProgram.alphaEnabled, state.alphaTest.enabled ? 1 : 0);
-        glUniform1i(m_skinProgram.alphaFunction, state.alphaTest.function & 7u);
-        glUniform1f(m_skinProgram.alphaReference, state.alphaTest.reference / 255.0f);
-        glUniform1i(m_skinProgram.fogEnabled, state.fog.enabled ? 1 : 0);
-        glUniform2f(m_skinProgram.fogRange, state.fog.start, state.fog.end);
-        glUniform4fv(m_skinProgram.fogColor, 1, fogColor);
+        glUniform4fv(skin.localPositions, 4, localPositions);
+        glUniform4fv(skin.localDirections, 4, localDirections);
+        glUniform4fv(skin.localCones, 4, localCones);
+        glUniform4fv(skin.localColors, 4, localColors);
+        glUniform1i(skin.sampler, 0);
+        if (&skin == &m_skinProgram)
+        {
+            glUniform1i(skin.useTexture, texture ? 1 : 0);
+            glUniform1i(skin.alphaEnabled, state.alphaTest.enabled && !solid ? 1 : 0);
+            glUniform1i(skin.alphaFunction, state.alphaTest.function & 7u);
+            glUniform1f(skin.alphaReference, state.alphaTest.reference / 255.0f);
+        }
+        glUniform1i(skin.fogEnabled, state.fog.enabled ? 1 : 0);
+        glUniform2f(skin.fogRange, state.fog.start, state.fog.end);
+        glUniform4fv(skin.fogColor, 1, fogColor);
         if (texture)
         {
             glEnable(GL_TEXTURE_2D);
@@ -2120,8 +3522,8 @@ private:
             }
             if (!valid)
                 return;
-            glUniform1i(m_skinProgram.skinCount, static_cast<GLint>(skinPart.paletteBones.size()));
-            glUniform4fv(m_skinProgram.skinRows, static_cast<GLsizei>(skinPart.paletteBones.size() * 3u), paletteRows.data());
+            glUniform1i(skin.skinCount, static_cast<GLint>(skinPart.paletteBones.size()));
+            glUniform4fv(skin.skinRows, static_cast<GLsizei>(skinPart.paletteBones.size() * 3u), paletteRows.data());
             glBindBuffer(GL_ARRAY_BUFFER, skinPart.vertexBuffer);
             glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, skinPart.indexBuffer);
             for (GLuint attribute = 0; attribute < 6u; ++attribute)
@@ -2204,6 +3606,196 @@ private:
     std::vector<GLuint> m_atlasPages;
     detail::ScreenBatch m_batch;
     std::vector<std::uint8_t> m_atlasScratch;
+    std::uint64_t m_frameNumber = 0;
+    std::uint32_t m_atlasWrites = 0; // P3FES_RESOURCE_DIAG=1
+    std::uint64_t m_atlasWriteUs = 0;
+
+    // ---- HD pictures (see HdMemory in renderer.h)
+    struct HdTexture
+    {
+        GLuint texture = 0u;
+        std::shared_ptr<HdMemory> memory;
+        std::size_t bytes = 0u;
+        std::uint64_t used = 0u; // frame
+    };
+    struct HdPage
+    {
+        GLuint texture = 0u;
+        void *pixels = nullptr;
+    };
+    struct HdGone
+    {
+        HdTexture texture;
+        std::uint64_t frame;
+    };
+    static constexpr std::size_t kHdLeaveFree = 8u << 20u, kHdMostAhead = 32u << 20u;
+    static constexpr std::uint32_t kHdPageBlocks = 256u; // a page is 1024x1024
+    std::unordered_map<std::string, HdTexture> m_hd;
+    std::unordered_map<std::string, detail::AtlasSlot> m_hdSmall; // in blocks
+    std::vector<HdPage> m_hdPages;
+    std::vector<HdGone> m_hdGone;
+    detail::AtlasAllocator m_hdAtlas{static_cast<int>(kHdPageBlocks)};
+    std::size_t m_hdBytes = 0u;
+    unsigned m_hdEvictions = 0u;
+    bool m_hdForScreen = false, m_hdFreeKnown = true;
+
+    // Free video memory. The emulator has no real number (more free than there is): there it is what a Vita has in a room, less the HD
+    // pictures. P3FES_HD_FREE_MB=n: n instead, to try what happens when it gets short.
+    std::size_t hdFree()
+    {
+        static const std::size_t pretended = [] { const char *v = std::getenv("P3FES_HD_FREE_MB"); return v ? static_cast<std::size_t>(std::atoi(v)) << 20u : std::size_t{0}; }();
+        const std::size_t free = vglMemFree(VGL_MEM_VRAM);
+        if (free > vglMemTotal(VGL_MEM_VRAM))
+            m_hdFreeKnown = false;
+        if (m_hdFreeKnown && pretended == 0u)
+            return free;
+        const std::size_t all = pretended ? pretended : std::size_t{72u << 20u};
+        return all > m_hdBytes ? all - m_hdBytes : 0u;
+    }
+
+    // A GL texture whose texels lie in memory of our own, so that another thread can fill it. The GL object keeps the 8x8 texels
+    // it was made with (as p3fes_native_movie.cpp does for the frames of the movies).
+    static GLuint makeHdObject(std::uint32_t width, std::uint32_t height, void *&pixels)
+    {
+        pixels = vglAlloc(width * height, VGL_MEM_VRAM);
+        if (!pixels)
+            return 0u;
+        GLuint texture = 0u;
+        glGenTextures(1, &texture);
+        glBindTexture(GL_TEXTURE_2D, texture);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        SceGxmTexture *const gxm = texture ? vglGetGxmTexture(GL_TEXTURE_2D) : nullptr;
+        if (!gxm || sceGxmTextureInitSwizzled(gxm, pixels, SCE_GXM_TEXTURE_FORMAT_UBC3_ABGR, width, height, 0) < 0)
+        {
+            if (texture)
+                glDeleteTextures(1, &texture);
+            vglFree(pixels);
+            pixels = nullptr;
+            texture = 0u;
+        }
+        glBindTexture(GL_TEXTURE_2D, 0);
+        return texture;
+    }
+
+    // A picture as numbers and 256 colours (TextureData::compact) in memory of our own.
+    static GLuint makeCompact(const TextureData &source, void *&memory)
+    {
+        const std::size_t pixels = static_cast<std::size_t>(source.width) * source.height;
+        for (const vglMemType type : {VGL_MEM_VRAM, VGL_MEM_RAM})
+            if ((memory = vglAlloc(pixels + 1024u + SCE_GXM_PALETTE_ALIGNMENT, type)))
+                break;
+        if (!memory)
+            return 0u;
+        auto *const out = static_cast<std::uint8_t *>(memory);
+        auto *const palette = reinterpret_cast<std::uint8_t *>((reinterpret_cast<std::uintptr_t>(out + pixels) + SCE_GXM_PALETTE_ALIGNMENT - 1u) & ~std::uintptr_t{SCE_GXM_PALETTE_ALIGNMENT - 1u});
+        detail::swizzle8(source.numbers.data(), source.width, source.height, out);
+        std::memcpy(palette, source.palette.data(), 1024u);
+        GLuint texture = 0u;
+        glGenTextures(1, &texture);
+        glBindTexture(GL_TEXTURE_2D, texture);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        SceGxmTexture *const gxm = texture ? vglGetGxmTexture(GL_TEXTURE_2D) : nullptr;
+        if (!gxm || sceGxmTextureInitSwizzled(gxm, out, SCE_GXM_TEXTURE_FORMAT_P8_ABGR, source.width, source.height, 0) < 0 ||
+            sceGxmTextureSetPalette(gxm, palette) < 0)
+        {
+            if (texture)
+                glDeleteTextures(1, &texture);
+            vglFree(memory);
+            memory = nullptr;
+            return 0u;
+        }
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+        return texture;
+    }
+    std::unordered_map<GLuint, void *> m_compactMemory;
+
+    void dropHd(const std::string &key)
+    {
+        if (const auto found = m_hd.find(key); found != m_hd.end())
+        {
+            m_hdGone.push_back({std::move(found->second), m_frameNumber});
+            m_hd.erase(found);
+        }
+        if (const auto found = m_hdSmall.find(key); found != m_hdSmall.end())
+        {
+            m_hdAtlas.release(found->second, m_frameNumber);
+            m_hdSmall.erase(found);
+        }
+    }
+
+    // Frees what no picture under way and no loader needs any more. When memory gets short, the picture that was not seen for the
+    // longest time goes first.
+    void tidyHd()
+    {
+        for (std::size_t i = 0; i < m_hdGone.size();)
+        {
+            HdGone &gone = m_hdGone[i];
+            if (gone.frame + detail::AtlasAllocator::kReuseDelay > m_frameNumber ||
+                gone.texture.memory->state.load(std::memory_order_acquire) == HdMemory::Writing)
+            {
+                ++i;
+                continue;
+            }
+            glDeleteTextures(1, &gone.texture.texture);
+            vglFree(gone.texture.memory->pixels);
+            m_hdBytes -= gone.texture.bytes;
+            gone = std::move(m_hdGone.back());
+            m_hdGone.pop_back();
+        }
+        for (auto it = m_hd.begin(); it != m_hd.end();) // not in the pack
+            if (it->second.memory->state.load(std::memory_order_acquire) == HdMemory::Failed)
+            {
+                m_hdGone.push_back({std::move(it->second), m_frameNumber});
+                it = m_hd.erase(it);
+            }
+            else
+                ++it;
+        if (m_hd.empty() || m_frameNumber % 16u != 0u)
+            return;
+        const std::size_t free = hdFree();
+        if (free >= kHdLeaveFree + (4u << 20u))
+            return;
+        auto oldest = m_hd.begin();
+        for (auto it = m_hd.begin(); it != m_hd.end(); ++it)
+            if (it->second.used < oldest->second.used)
+                oldest = it;
+        if (oldest->second.used + 60u < m_frameNumber || free < kHdLeaveFree / 2u) // the game itself needs it
+        {
+            ++m_hdEvictions;
+            dropHd(std::string(oldest->first));
+        }
+    }
+
+    void closeHd()
+    {
+        for (auto &[key, texture] : m_hd)
+            m_hdGone.push_back({std::move(texture), 0u});
+        m_hd.clear();
+        m_hdSmall.clear();
+        m_hdAtlas.clear();
+        tidyHd();
+        for (HdPage &page : m_hdPages)
+        {
+            glDeleteTextures(1, &page.texture);
+            vglFree(page.pixels);
+        }
+        m_hdPages.clear();
+    }
+
+    // The HD texture for a screen draw, 0: none
+    GLuint hdTextureFor(const std::string &key)
+    {
+        if (!m_hdForScreen || m_target || m_hd.empty())
+            return 0u;
+        const auto found = m_hd.find(key);
+        if (found == m_hd.end() || found->second.memory->state.load(std::memory_order_acquire) != HdMemory::Written)
+            return 0u;
+        found->second.used = m_frameNumber;
+        return found->second.texture;
+    }
 
     void storeSmallTexture(const std::string &key, const TextureData &source)
     {
@@ -2213,8 +3805,9 @@ private:
         small.width = source.width;
         small.height = source.height;
         small.rgba = source.rgba;
-        if (small.slot.valid())
-            writeAtlasSlot(small); // already placed: refresh its pixels
+        // Already placed: the new pixels get a place of their own on first use. Pictures under way still sample the old one.
+        m_atlas.release(small.slot, m_frameNumber);
+        small.slot = {};
     }
 
     void dropSmallTexture(const std::string &key)
@@ -2222,7 +3815,7 @@ private:
         const auto found = m_smallTextures.find(key);
         if (found == m_smallTextures.end())
             return;
-        m_atlas.release(found->second.slot);
+        m_atlas.release(found->second.slot, m_frameNumber);
         m_smallTextures.erase(found);
     }
 
@@ -2249,11 +3842,25 @@ private:
 
     void writeAtlasSlot(const SmallTexture &small)
     {
+        const std::uint64_t t0 = resourceDiagEnabled() ? diagNowUs() : 0u;
         detail::padAtlasPixels(small.rgba.data(), small.slot.w, small.slot.h, m_atlasScratch);
         glBindTexture(GL_TEXTURE_2D, atlasPage(small.slot.page));
+        // vitaGL copies a whole texture (here a 1 MB page, read back from video memory) before it changes a part of one
+        // that was drawn in the last frames. A menu line brings new letters with every button press. The slot is unused by
+        // every picture under way (AtlasAllocator::kReuseDelay), so it is written in place. P3FES_ATLAS_IN_PLACE=0: copy.
+        static const bool inPlace = [] { const char *v = std::getenv("P3FES_ATLAS_IN_PLACE"); return !(v && *v == '0'); }();
+        if (inPlace)
+            vglInPlaceTexSubImage(GL_TRUE);
         glTexSubImage2D(GL_TEXTURE_2D, 0, small.slot.x - 1, small.slot.y - 1, small.slot.w + 2, small.slot.h + 2,
                         GL_RGBA, GL_UNSIGNED_BYTE, m_atlasScratch.data());
+        if (inPlace)
+            vglInPlaceTexSubImage(GL_FALSE);
         glBindTexture(GL_TEXTURE_2D, 0);
+        if (t0)
+        {
+            ++m_atlasWrites;
+            m_atlasWriteUs += diagNowUs() - t0;
+        }
     }
 
     // The atlas slot of a named texture, placed on first use; null when it has none (too big, atlas full, off).
@@ -2265,7 +3872,7 @@ private:
         SmallTexture &small = found->second;
         if (!small.slot.valid())
         {
-            small.slot = m_atlas.allocate(static_cast<int>(small.width), static_cast<int>(small.height));
+            small.slot = m_atlas.allocate(static_cast<int>(small.width), static_cast<int>(small.height), m_frameNumber);
             if (!small.slot.valid())
                 return nullptr;
             writeAtlasSlot(small);
@@ -2280,6 +3887,8 @@ private:
         const std::uint64_t t0 = timing ? diagNowUs() : 0u;
         GLuint texture = 0u;
         SmallTexture *small = nullptr;
+        const detail::AtlasSlot *hdSmall = nullptr;
+        bool hd = false;
         if (!textureName.empty())
         {
             const std::string key = textureKey(textureName);
@@ -2291,17 +3900,25 @@ private:
                     inside = false;
                     break;
                 }
-            if (inside)
+            if (inside && m_hdForScreen && !m_hdSmall.empty())
+                if (const auto found = m_hdSmall.find(key); found != m_hdSmall.end())
+                    hdSmall = &found->second;
+            if (!hdSmall)
+                texture = hdTextureFor(key);
+            hd = hdSmall || texture;
+            if (inside && !hd)
                 small = atlasSlotFor(key);
-            if (!small)
+            if (!small && !hd)
             {
                 const auto found = m_textures.find(key);
                 if (found != m_textures.end())
                     texture = found->second;
             }
         }
-        const bool linear = (small != nullptr || texture != 0u) && wholeTextureLinear(vertices, state);
-        const GLuint page = small ? atlasPage(small->slot.page) : texture;
+        // The texels of an HD picture are smaller than the screen's pixels: point sampling would drop some, and the filter does not
+        // reach over the edge of a part of a sheet.
+        const bool linear = hd || ((small != nullptr || texture != 0u) && wholeTextureLinear(vertices, state));
+        const GLuint page = hdSmall ? m_hdPages[static_cast<std::size_t>(hdSmall->page)].texture : small ? atlasPage(small->slot.page) : texture;
         const std::uintptr_t id = static_cast<std::uintptr_t>(page);
         if (!m_batch.accepts(sourceWidth, sourceHeight, id, linear, m_screenPlacement, state, vertices.data(),
                              vertices.size()))
@@ -2313,12 +3930,14 @@ private:
         const std::size_t first = m_batch.vertices.size();
         m_batch.vertices.insert(m_batch.vertices.end(), vertices.begin(), vertices.end());
         ScreenVertex *added = m_batch.vertices.data() + first;
-        if (small)
+        if (small || hdSmall)
         {
-            const float scaleU = static_cast<float>(small->slot.w) / detail::AtlasAllocator::kPageSize;
-            const float scaleV = static_cast<float>(small->slot.h) / detail::AtlasAllocator::kPageSize;
-            const float baseU = static_cast<float>(small->slot.x) / detail::AtlasAllocator::kPageSize;
-            const float baseV = static_cast<float>(small->slot.y) / detail::AtlasAllocator::kPageSize;
+            const detail::AtlasSlot &slot = hdSmall ? *hdSmall : small->slot;
+            const float side = hdSmall ? static_cast<float>(kHdPageBlocks) : static_cast<float>(detail::AtlasAllocator::kPageSize);
+            const float scaleU = static_cast<float>(slot.w) / side;
+            const float scaleV = static_cast<float>(slot.h) / side;
+            const float baseU = static_cast<float>(slot.x) / side;
+            const float baseV = static_cast<float>(slot.y) / side;
             for (std::size_t i = 0; i < vertices.size(); ++i)
             {
                 added[i].u = baseU + added[i].u * scaleU;
@@ -2336,7 +3955,203 @@ private:
         }
     }
 
+    // ---- the haze at the edges of the screen, and glows (P3FES_VEILS=0 turns it off) --------------------------------------
+    // The game draws such a sprite in two steps: its shape into the picture's alpha only, then a picture (mostly the screen
+    // itself, a little moved) through that alpha. The train of May 9 has a hundred of them, each a quarter of the screen: two
+    // hundred draws, and most of the GPU's time. Here one draw has both textures, with the shape as the alpha it blends
+    // with, and the ones that follow each other go together. The colour is the same; the alpha left behind is the shape's,
+    // which only a draw that has just written its own looks at.
+    struct VeilVertex
+    {
+        float x, y, z, shapeU, shapeV, u, v;
+        std::uint8_t color[4];
+    };
+    struct Veil
+    {
+        std::vector<ScreenVertex> shape; // a shape that waits for its picture
+        std::string shapeName;
+        ScreenDrawState shapeState;
+        float shapeWidth = 0.0f, shapeHeight = 0.0f;
+        ScreenPlacement shapePlacement = ScreenPlacement::Centre;
+        std::vector<VeilVertex> vertices; // together so far, with:
+        GLuint shapeTexture = 0, picture = 0;
+        ScreenDrawState shapeUsed, state;
+        float width = 0.0f, height = 0.0f;
+        ScreenPlacement placement = ScreenPlacement::Centre;
+        std::array<GLuint, 4> buffers{}; // in turn
+        std::uint32_t next = 0;
+    } m_veil;
+    VeilProgram m_veilProgram;
+
+    // True: taken. Everything else that draws or changes textures comes through flushScreenBatch() first.
+    bool offerVeil(const std::vector<ScreenVertex> &vertices, float sourceWidth, float sourceHeight, std::string_view name, const ScreenDrawState &state)
+    {
+        if (!m_veilProgram.program)
+            return false;
+        const auto plain = [&](const ScreenDrawState &s) {
+            return !name.empty() && !s.fog.enabled && !s.depthWrite && !s.destinationAlphaTest && s.linearFilter &&
+                   (!s.depthTest || s.depthFunction == ScreenDepthFunction::Always) &&
+                   (!s.alphaTest.enabled || s.alphaFailAction == ScreenAlphaFailAction::FramebufferOnly);
+        };
+        if (state.alphaOnlyWrite)
+        {
+            if (vertices.size() != 6u || !plain(state) || state.blend != ScreenBlend::Alpha || m_textures.find(textureKey(name)) == m_textures.end())
+                return emptyVeil();
+            // A shape whose picture was left out (beside the screen) is written over by the next one, or not looked at.
+            if (!m_veil.shape.empty() && m_veil.vertices.empty())
+                emptyVeil();
+            if (m_veil.vertices.empty() && m_batch.active)
+                flushBatchOnly(); // it comes before
+            m_veil.shape = vertices;
+            m_veil.shapeName = textureKey(name);
+            m_veil.shapeState = state;
+            m_veil.shapeWidth = sourceWidth;
+            m_veil.shapeHeight = sourceHeight;
+            m_veil.shapePlacement = m_screenPlacement;
+            return true;
+        }
+        const std::vector<ScreenVertex> &shape = m_veil.shape;
+        const bool pair = shape.size() == vertices.size() && plain(state) && sourceWidth == m_veil.shapeWidth && sourceHeight == m_veil.shapeHeight &&
+            m_screenPlacement == m_veil.shapePlacement &&
+            (state.blend == ScreenBlend::DestinationAlpha || state.blend == ScreenBlend::DestinationAlphaAdditive || state.blend == ScreenBlend::DestinationAlphaSubtractive) &&
+            std::equal(shape.begin(), shape.end(), vertices.begin(), [](const ScreenVertex &a, const ScreenVertex &b) {
+                return a.x == b.x && a.y == b.y && a.color[3] == b.color[3];
+            });
+        const auto picture = pair ? m_textures.find(textureKey(name)) : m_textures.end();
+        const auto shapeTexture = pair ? m_textures.find(m_veil.shapeName) : m_textures.end();
+        if (picture == m_textures.end() || shapeTexture == m_textures.end())
+            return emptyVeil();
+        if (!m_veil.vertices.empty() &&
+            (m_veil.picture != picture->second || m_veil.shapeTexture != shapeTexture->second || m_veil.width != sourceWidth || m_veil.height != sourceHeight ||
+             m_veil.placement != m_screenPlacement || !detail::sameScreenState(m_veil.state, state) || !detail::sameScreenState(m_veil.shapeUsed, m_veil.shapeState)))
+            drawVeils();
+        if (m_veil.vertices.empty())
+        {
+            m_veil.picture = picture->second;
+            m_veil.shapeTexture = shapeTexture->second;
+            m_veil.state = state;
+            m_veil.shapeUsed = m_veil.shapeState;
+            m_veil.width = sourceWidth;
+            m_veil.height = sourceHeight;
+            m_veil.placement = m_screenPlacement;
+        }
+        for (std::size_t i = 0; i < vertices.size(); ++i)
+        {
+            const ScreenVertex &a = shape[i], &b = vertices[i];
+            m_veil.vertices.push_back({b.x, b.y, b.z, a.u, a.v, b.u, b.v, {b.color[0], b.color[1], b.color[2], a.color[3]}});
+        }
+        m_veil.shape.clear();
+        return true;
+    }
+
+    // What has been taken goes to the GPU. Always false, for offerVeil.
+    bool emptyVeil()
+    {
+        drawVeils();
+        if (m_veil.shape.empty())
+            return false;
+        const std::vector<ScreenVertex> shape = std::move(m_veil.shape);
+        m_veil.shape.clear();
+        // Also the last one of a row: a plain colour can follow through it (the flash of a hit), which without the shape is a big square.
+        const ScreenPlacement saved = m_screenPlacement;
+        m_screenPlacement = m_veil.shapePlacement;
+        drawScreenPrimitive(shape, m_veil.shapeWidth, m_veil.shapeHeight, m_veil.shapeName, m_veil.shapeState, GL_TRIANGLES);
+        m_screenPlacement = saved;
+        return false;
+    }
+
+    void drawVeils()
+    {
+        if (m_veil.vertices.empty())
+            return;
+        const std::uint64_t t0 = resourceDiagEnabled() ? diagNowUs() : 0u;
+        const ScreenPlacement saved = m_screenPlacement;
+        m_screenPlacement = m_veil.placement;
+        const FitViewport viewport = screenViewport(m_veil.width, m_veil.height,
+            FitViewport{0, 0, std::max(GetScreenWidth(), 1), std::max(GetScreenHeight(), 1)}, fitViewport);
+        float left = 0.0f, right = m_veil.width;
+        if (m_widescreen == 2 && m_screenPlacement == ScreenPlacement::Wide)
+        {
+            const float span = static_cast<float>(viewport.width) * m_veil.width /
+                               static_cast<float>(std::max(fitViewport(m_veil.width, m_veil.height).width, 1));
+            left = (m_veil.width - span) * 0.5f;
+            right = left + span;
+        }
+        m_screenPlacement = saved;
+        glDisable(GL_SCISSOR_TEST);
+        glViewport(viewport.x, viewport.y, viewport.width, viewport.height);
+        glDisable(GL_ALPHA_TEST);
+        glDisable(GL_FOG);
+        glDisable(GL_CULL_FACE);
+        glDisable(GL_DEPTH_TEST);
+        glDepthMask(GL_FALSE);
+        glEnable(GL_BLEND);
+        glBlendEquationSeparate(m_veil.state.blend == ScreenBlend::DestinationAlphaSubtractive ? GL_FUNC_REVERSE_SUBTRACT : GL_FUNC_ADD, GL_FUNC_ADD);
+        glBlendFuncSeparate(GL_SRC_ALPHA, m_veil.state.blend == ScreenBlend::DestinationAlpha ? GL_ONE_MINUS_SRC_ALPHA : GL_ONE, GL_ONE, GL_ZERO);
+        glDisableClientState(GL_VERTEX_ARRAY);
+        glDisableClientState(GL_COLOR_ARRAY);
+        glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+        const auto bind = [](GLenum unit, GLuint texture, const ScreenDrawState &state) {
+            glActiveTexture(unit);
+            glBindTexture(GL_TEXTURE_2D, texture);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, state.clampU ? GL_CLAMP_TO_EDGE : GL_REPEAT);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, state.clampV ? GL_CLAMP_TO_EDGE : GL_REPEAT);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        };
+        bind(GL_TEXTURE1, m_veil.picture, m_veil.state);
+        bind(GL_TEXTURE0, m_veil.shapeTexture, m_veil.shapeUsed);
+        glUseProgram(m_veilProgram.program);
+        const GLfloat place[4]{2.0f / (right - left), -1.0f - 2.0f * left / (right - left), -2.0f / m_veil.height, 1.0f};
+        glUniform4fv(m_veilProgram.place, 1, place);
+        glUniform1i(m_veilProgram.shape, 0);
+        glUniform1i(m_veilProgram.picture, 1);
+        GLuint &buffer = m_veil.buffers[m_veil.next++ % m_veil.buffers.size()];
+        if (!buffer)
+            glGenBuffers(1, &buffer);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+        glBindBuffer(GL_ARRAY_BUFFER, buffer);
+        glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizei>(m_veil.vertices.size() * sizeof(VeilVertex)), m_veil.vertices.data(), GL_STREAM_DRAW);
+        for (GLuint attribute = 0; attribute < 4u; ++attribute)
+            glEnableVertexAttribArray(attribute);
+        const auto at = [](std::size_t offset) { return reinterpret_cast<const void *>(offset); };
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(VeilVertex), at(offsetof(VeilVertex, x)));
+        glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(VeilVertex), at(offsetof(VeilVertex, shapeU)));
+        glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, sizeof(VeilVertex), at(offsetof(VeilVertex, u)));
+        glVertexAttribPointer(3, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(VeilVertex), at(offsetof(VeilVertex, color)));
+        glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(m_veil.vertices.size()));
+        glUseProgram(0);
+        for (GLuint attribute = 0; attribute < 4u; ++attribute)
+            glDisableVertexAttribArray(attribute);
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        // the renderer's normal state, as drawScreenPrimitive leaves it
+        glDisable(GL_TEXTURE_2D);
+        glShadeModel(GL_SMOOTH);
+        glEnable(GL_DEPTH_TEST);
+        glDepthMask(GL_TRUE);
+        glDepthFunc(GL_LEQUAL);
+        glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
+        glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ZERO);
+        m_in3D = false;
+        ++m_veilDraws;
+        m_veilSprites += static_cast<std::uint32_t>(m_veil.vertices.size() / 6u);
+        if (t0)
+            m_veilUs += diagNowUs() - t0;
+        m_veil.vertices.clear();
+    }
+    std::uint32_t m_veilDraws = 0, m_veilSprites = 0; // since the last report
+    std::uint64_t m_veilUs = 0;
+
     void flushScreenBatch()
+    {
+        emptyVeil();
+        flushBatchOnly();
+    }
+    void flushBatchOnly()
     {
         leaveMesh();
         if (!m_batch.active)
@@ -2404,6 +4219,8 @@ private:
         GLuint texture = 0u;
         if (forcedTexture >= 0)
             texture = static_cast<GLuint>(forcedTexture);
+        else if (!textureName.empty() && (texture = hdTextureFor(textureKey(textureName))) != 0u)
+            forcedLinear = 1;
         else if (!textureName.empty())
         {
             const auto found = m_textures.find(textureKey(textureName));
@@ -2450,6 +4267,11 @@ private:
         case ScreenBlend::DestinationAlphaAdditive:
             glEnable(GL_BLEND);
             glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
+            glBlendFuncSeparate(GL_DST_ALPHA, GL_ONE, GL_ONE, GL_ZERO);
+            break;
+        case ScreenBlend::DestinationAlphaSubtractive:
+            glEnable(GL_BLEND);
+            glBlendEquationSeparate(GL_FUNC_REVERSE_SUBTRACT, GL_FUNC_ADD);
             glBlendFuncSeparate(GL_DST_ALPHA, GL_ONE, GL_ONE, GL_ZERO);
             break;
         case ScreenBlend::DestinationAlpha:
@@ -2590,6 +4412,7 @@ private:
         flushScreenBatch();
         const std::string key = textureKey(name);
         dropSmallTexture(key);
+        dropHd(key);
         auto found = m_textures.find(key);
         if (found == m_textures.end())
             return;
@@ -2603,23 +4426,78 @@ private:
                 m_target = nullptr;
                 ps2xVitaGlMutex().unlock();
             }
-            glFinish();
-            if (target->second.framebuffer)
-                glDeleteFramebuffers(1, &target->second.framebuffer);
+            // Portraits of speakers come and go. Making and deleting their targets costs a wait for the GPU each time, so a few
+            // are kept for the next one of the same size.
+            if (target->second.framebuffer && found->second && m_spareTargets.size() < kSpareTargets)
+            {
+                m_spareTargets.push_back({target->second, found->second});
+                m_targets.erase(target);
+                m_textures.erase(found);
+                m_textureSizes.erase(key);
+                return;
+            }
+            const GLuint framebuffer = target->second.framebuffer;
             m_targets.erase(target);
+            deleteLater(framebuffer, found->second, key);
         }
-        if (found->second)
-        {
-            // Texture retirement can happen after its last CPU-side reference
-            // is dropped while an earlier draw still references the GL object.
-            // Wait for submitted work before deleting it; this path is used
-            // for unload/replacement, not for per-frame draws.
-            glFinish();
-            glDeleteTextures(1, &found->second);
-        }
+        else
+            deleteLater(0u, found->second, key);
         m_textures.erase(found);
         m_textureSizes.erase(key);
     }
+
+    // A picture under way may still use a texture that goes away. Waiting for it here (glFinish) took 20 to 24 ms, and every old
+    // letter of a talk is such a texture: two or three late pictures for each sentence. They go a few pictures later instead.
+    void deleteLater(GLuint framebuffer, GLuint texture, const std::string &key)
+    {
+        if (framebuffer == 0u && texture == 0u)
+            return;
+        const auto size = m_textureSizes.find(key);
+        const std::size_t bytes = size != m_textureSizes.end() ? std::size_t{size->second[0]} * size->second[1] * 4u : 0u;
+        m_gone.push_back({framebuffer, texture, bytes, m_frameNumber});
+        m_goneBytes += bytes;
+        if (m_goneBytes > kGoneMost) // a room that is left: the next one needs the memory
+        {
+            glFinish();
+            deleteGone(true);
+        }
+    }
+    void deleteGone(bool all)
+    {
+        std::size_t kept = 0u;
+        for (const Gone &gone : m_gone)
+        {
+            if (!all && gone.frame + detail::AtlasAllocator::kReuseDelay > m_frameNumber)
+            {
+                m_gone[kept++] = gone;
+                continue;
+            }
+            if (gone.framebuffer)
+                glDeleteFramebuffers(1, &gone.framebuffer);
+            if (gone.texture)
+            {
+                glDeleteTextures(1, &gone.texture);
+                m_solidTextures.erase(gone.texture);
+                m_swizzledTextures.erase(gone.texture);
+                if (const auto own = m_compactMemory.find(gone.texture); own != m_compactMemory.end())
+                {
+                    vglFree(own->second);
+                    m_compactMemory.erase(own);
+                }
+            }
+            m_goneBytes -= gone.bytes;
+        }
+        m_gone.resize(kept);
+    }
+    struct Gone
+    {
+        GLuint framebuffer, texture;
+        std::size_t bytes;
+        std::uint64_t frame;
+    };
+    static constexpr std::size_t kGoneMost = 8u << 20u;
+    std::vector<Gone> m_gone; // deleted by the game, perhaps still in a picture under way
+    std::size_t m_goneBytes = 0u;
 
     void removeMeshLocked(MeshId id)
     {
@@ -2636,7 +4514,7 @@ private:
     bool m_in3D = false;
     bool m_gpuSkinEnabled = false;
     std::uint32_t m_instanceFrame = 0; // counts beginFrame calls, for DrawPart::Instance::usedFrame
-    SkinProgram m_skinProgram{};
+    SkinProgram m_skinProgram{}, m_skinSolidProgram{};
     std::uint64_t m_gpuSkinReportFrames = 0;
     // Time inside drawScreenPrimitive by phase (P3FES_RESOURCE_DIAG), microseconds since the last report.
     struct ScreenTiming
@@ -2898,6 +4776,7 @@ private:
     // Puts the baseline state back and draws any pending merged batch. A no-op outside a run.
     void leaveMesh()
     {
+        flushRigid();
         if (!m_gl.inRun)
             return;
         flushMerge(nullptr);
@@ -2964,10 +4843,163 @@ private:
     // eligible and nothing was changed. `model` is the matrix currently pushed by drawMeshImpl.
     bool tryMergePart(DrawPart &part, const Matrix4 &model, const MeshDrawState &state)
     {
-        if (part.cpuIndices.empty() || part.skinned || part.gpuVertices.size() != part.sourceVertices.size())
-            return false;
         const std::size_t count = part.sourceVertices.size();
         if (count > meshMergeMaxVerts() || !meshFastRegenEnabled())
+            return false;
+        MergeSig sig;
+        detail::RegenContext context;
+        if (!mergeInputs(part, model, state, sig, context))
+            return false;
+        if (m_merge.parts &&
+            (!sig.same(m_merge.sig) || m_merge.verts.size() + count > 65535u))
+            flushMerge(&model);
+        if (!m_merge.parts)
+            m_merge.sig = sig;
+        const std::size_t base = m_merge.verts.size();
+        m_merge.verts.resize(base + count);
+        GpuVertex *out = m_merge.verts.data() + base;
+        detail::regenerateVertices(context, false, nullptr, part.sourceVertices.data(), out, count);
+        placeInWorld(part, model, out);
+        const std::size_t firstIndex = m_merge.indices.size();
+        m_merge.indices.resize(firstIndex + part.cpuIndices.size());
+        for (std::size_t i = 0; i < part.cpuIndices.size(); ++i)
+            m_merge.indices[firstIndex + i] = static_cast<std::uint16_t>(part.cpuIndices[i] + base);
+        ++m_merge.parts;
+        MeshTiming &t = m_target ? m_meshTimingTarget : m_meshTiming;
+        ++t.mergedParts;
+        t.mergedVerts += static_cast<std::uint32_t>(count);
+        return true;
+    }
+
+    static void placeInWorld(const DrawPart &part, const Matrix4 &model, GpuVertex *out)
+    {
+        for (std::size_t i = 0; i < part.sourceVertices.size(); ++i)
+        {
+            const auto &p = part.sourceVertices[i].position;
+            out[i].position[0] = model[0] * p[0] + model[4] * p[1] + model[8] * p[2] + model[12];
+            out[i].position[1] = model[1] * p[0] + model[5] * p[1] + model[9] * p[2] + model[13];
+            out[i].position[2] = model[2] * p[0] + model[6] * p[1] + model[10] * p[2] + model[14];
+        }
+    }
+
+    // ---- copies of one small mesh in one draw (P3FES_MESH_COPIES) -----------------------------------------------------
+    // An effect made of little models (the petals of the cherry trees: 200 of the 292 draws of scene 802) draws the same mesh
+    // again and again with another matrix and colour. On the Vita each was a buffer write and a draw of its own, about
+    // 66 us on the drawing thread for a dozen vertices. Their vertices are now shaded as before, placed in the world here,
+    // and drawn together. Only draws that follow each other in the list are joined, so nothing changes its order. The
+    // vertices go through a buffer object: with client arrays (P3FES_MESH_MERGE) a wrong triangle was seen on the console.
+    struct CopyBatch
+    {
+        bool active = false;
+        MeshId id = 0;
+        std::size_t expected = 0;
+        std::uint32_t copies = 0;
+        MergeSig sig;
+        std::vector<GpuVertex> verts;
+        std::array<GLuint, 4> buffers{}; // in turn
+        std::uint32_t next = 0;
+    };
+    CopyBatch m_copies;
+
+    // False: this one has to be drawn on its own (nothing was changed).
+    bool addCopy(const Matrix4 &model, const MeshDrawState &state)
+    {
+        const auto found = m_meshes.find(m_copies.id);
+        if (found == m_meshes.end())
+            return false;
+        DrawPart &part = found->second.front();
+        MergeSig sig;
+        detail::RegenContext context;
+        if (!mergeInputs(part, model, state, sig, context))
+            return false;
+        const std::size_t count = part.sourceVertices.size();
+        if (m_copies.copies && (!sig.same(m_copies.sig) || m_copies.verts.size() + count > 65535u))
+            flushCopies();
+        if (!m_copies.copies)
+        {
+            m_copies.sig = sig;
+            m_copies.verts.clear();
+            m_copies.verts.reserve(std::min<std::size_t>(m_copies.expected * count, 65535u));
+        }
+        const std::size_t base = m_copies.verts.size();
+        m_copies.verts.resize(base + count);
+        GpuVertex *out = m_copies.verts.data() + base;
+        detail::regenerateVertices(context, false, nullptr, part.sourceVertices.data(), out, count);
+        placeInWorld(part, model, out);
+        ++m_copies.copies;
+        return true;
+    }
+
+    void flushCopies()
+    {
+        if (!m_copies.copies)
+            return;
+        flushRigid(); // drawn before them
+        const std::uint32_t copies = m_copies.copies;
+        m_copies.copies = 0;
+        const auto found = m_meshes.find(m_copies.id);
+        if (found == m_meshes.end())
+            return;
+        DrawPart &part = found->second.front();
+        const std::size_t count = part.sourceVertices.size();
+        if (!m_in3D)
+            apply3D();
+        if (part.copyCapacity < copies)
+        {
+            const std::uint32_t most = static_cast<std::uint32_t>(65535u / count);
+            std::uint32_t capacity = 16u;
+            while (capacity < copies)
+                capacity *= 2u;
+            capacity = std::min(capacity, most);
+            std::vector<std::uint16_t> indices;
+            indices.reserve(part.cpuIndices.size() * capacity);
+            for (std::uint32_t copy = 0; copy < capacity; ++copy)
+                for (const std::uint16_t index : part.cpuIndices)
+                    indices.push_back(static_cast<std::uint16_t>(index + copy * count));
+            if (!part.copyIndexBuffer)
+                glGenBuffers(1, &part.copyIndexBuffer);
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, part.copyIndexBuffer);
+            glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizei>(indices.size() * sizeof(std::uint16_t)), indices.data(), GL_STATIC_DRAW);
+            part.copyCapacity = capacity;
+        }
+        else
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, part.copyIndexBuffer);
+        GLuint &buffer = m_copies.buffers[m_copies.next++ % m_copies.buffers.size()];
+        if (!buffer)
+            glGenBuffers(1, &buffer);
+        glBindBuffer(GL_ARRAY_BUFFER, buffer);
+        glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizei>(m_copies.verts.size() * sizeof(GpuVertex)), m_copies.verts.data(), GL_STREAM_DRAW);
+
+        const MergeSig &sig = m_copies.sig;
+        glMatrixMode(GL_MODELVIEW);
+        glsAlpha(sig.alpha);
+        glsFog(sig.fog);
+        glsShade(sig.gouraud);
+        glsCap(m_gl.depthTest, GL_DEPTH_TEST, sig.depthTest);
+        glsDepthMask(sig.depthWrite);
+        glsCull(sig.cull);
+        glsBlend(sig.blendEnabled, sig.blendEnabled && sig.subtract, sig.src, sig.dst);
+        glEnableClientState(GL_VERTEX_ARRAY);
+        glEnableClientState(GL_COLOR_ARRAY);
+        glsPointers(buffer, sig.texture != 0u);
+        glsTexture(sig.texture, sig.sampler);
+        glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(part.cpuIndices.size() * copies), GL_UNSIGNED_SHORT, nullptr);
+        glBlendEquation(GL_FUNC_ADD);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        meshEpilogue();
+        MeshTiming &t = m_target ? m_meshTimingTarget : m_meshTiming;
+        t.mergedParts += copies;
+        t.mergedVerts += static_cast<std::uint32_t>(m_copies.verts.size());
+        ++t.mergeBatches;
+        ++t.glDraws;
+    }
+
+    // What a joined draw needs of one unskinned part: the state it is drawn with and the inputs of its colours. False: it
+    // has to be drawn on its own (more than one pass, lights the kernel does not know, a matrix with perspective).
+    bool mergeInputs(const DrawPart &part, const Matrix4 &model, const MeshDrawState &state, MergeSig &sig, detail::RegenContext &context)
+    {
+        if (part.cpuIndices.empty() || part.skinned || part.gpuVertices.size() != part.sourceVertices.size())
             return false;
         if (model[3] != 0.0f || model[7] != 0.0f || model[11] != 0.0f || model[15] != 1.0f)
             return false;
@@ -2978,7 +5010,6 @@ private:
         if (material < state.materialEnvPasses.size() && state.materialEnvPasses[material].enabled && part.hasNormals &&
             !state.materialEnvPasses[material].textureName.empty())
             return false;
-        MergeSig sig;
         sig.alpha = state.alphaTest;
         if (alphaTestFbOnly(state.alphaTest))
         {
@@ -2990,7 +5021,6 @@ private:
         const MeshDrawState::UvTransform defaultUv{};
         const MeshDrawState::UvTransform &uv =
             material < state.materialUvTransforms.size() ? state.materialUvTransforms[material] : defaultUv;
-        detail::RegenContext context;
         if (!detail::prepareRegenContext(context, model, state.skinPalette, part.material, color, part.lighting,
                                          part.hasPrelight, state, uv))
             return false;
@@ -3020,30 +5050,11 @@ private:
                 sig.sampler = resolveMeshSampler(state, material < state.materialSamplers.size() ? &state.materialSamplers[material] : nullptr);
             }
         }
-        if (m_merge.parts &&
-            (!sig.same(m_merge.sig) || m_merge.verts.size() + count > 65535u))
-            flushMerge(&model);
-        if (!m_merge.parts)
-            m_merge.sig = sig;
-        const std::size_t base = m_merge.verts.size();
-        m_merge.verts.resize(base + count);
-        GpuVertex *out = m_merge.verts.data() + base;
-        detail::regenerateVertices(context, false, nullptr, part.sourceVertices.data(), out, count);
-        for (std::size_t i = 0; i < count; ++i)
+        if (solidPart(part, state, material < state.materialBlends.size() ? &state.materialBlends[material] : nullptr, color[3], sig.texture))
         {
-            const auto &p = part.sourceVertices[i].position;
-            out[i].position[0] = model[0] * p[0] + model[4] * p[1] + model[8] * p[2] + model[12];
-            out[i].position[1] = model[1] * p[0] + model[5] * p[1] + model[9] * p[2] + model[13];
-            out[i].position[2] = model[2] * p[0] + model[6] * p[1] + model[10] * p[2] + model[14];
+            sig.alpha = {};
+            sig.blendEnabled = false;
         }
-        const std::size_t firstIndex = m_merge.indices.size();
-        m_merge.indices.resize(firstIndex + part.cpuIndices.size());
-        for (std::size_t i = 0; i < part.cpuIndices.size(); ++i)
-            m_merge.indices[firstIndex + i] = static_cast<std::uint16_t>(part.cpuIndices[i] + base);
-        ++m_merge.parts;
-        MeshTiming &t = m_target ? m_meshTimingTarget : m_meshTiming;
-        ++t.mergedParts;
-        t.mergedVerts += static_cast<std::uint32_t>(count);
         return true;
     }
 
@@ -3117,6 +5128,9 @@ private:
         int height = 0;
     };
     std::unordered_map<std::string, Target> m_targets; // colour textures live in m_textures
+    struct SpareTarget { Target target; GLuint texture; };
+    static constexpr std::size_t kSpareTargets = 4;
+    std::vector<SpareTarget> m_spareTargets; // no longer used by the game, with their colour textures
     Target *m_target = nullptr;
     int m_widescreen = 0;
     WorldPlacement m_worldPlacement = WorldPlacement::Full;
@@ -3125,6 +5139,10 @@ private:
 template <typename Viewport, typename Fit>
     Viewport screenViewport(float sourceWidth, float sourceHeight, Viewport full, Fit fit) const
     {
+        // Screen vertices still use guest coordinates. Use the same display
+        // rectangle as the world so overlays line up with the camera.
+        if (m_widescreen == 0)
+            return ps2Viewport();
         if (m_widescreen == 1 || (m_widescreen == 2 && (m_screenPlacement == ScreenPlacement::Stretch || m_screenPlacement == ScreenPlacement::Wide)))
             return full;
         Viewport viewport = fit(sourceWidth, sourceHeight);
@@ -3171,7 +5189,7 @@ template <typename Viewport, typename Fit>
         }
         if (m_widescreen != 0)
             return {0, 0, std::max(GetScreenWidth(), 1), std::max(GetScreenHeight(), 1)};
-        return fitViewport(640.0f, 448.0f);
+        return ps2Viewport();
     }
     std::unordered_map<MeshId, std::vector<DrawPart>> m_meshes;
     std::unordered_map<std::string, GLuint> m_textures;

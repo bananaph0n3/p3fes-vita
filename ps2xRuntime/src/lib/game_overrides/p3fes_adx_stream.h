@@ -81,8 +81,13 @@ namespace p3fes_native_bgm::detail
         bool openRange(const std::string &path, uint64_t offset, uint64_t size,
                        bool resampleTo48k = true);
 
+        // Caller keeps the file alive and grants exclusive use until close().
+        bool openBorrowed(std::FILE *file, uint64_t offset, uint64_t size, bool resample = true);
+        // Caller owns the immutable span until close().
+        bool openMemory(const uint8_t *data, size_t size);
         void close();
-        bool isOpen() const { return file_ != nullptr; }
+        bool decodeFailed() const { return failed_; }
+        bool isOpen() const { return file_ || memory_; }
 
         // sampleRate/totalFrames/loopStart/loopEndExclusive are in output
         // frames (48 kHz unless resampling was disabled). channels is always 2.
@@ -120,6 +125,8 @@ namespace p3fes_native_bgm::detail
         bool refillSource();
 
         std::FILE *file_ = nullptr;
+        const uint8_t *memory_ = nullptr;
+        bool borrowed_ = false;
         WaveMetadata metadata_{};
 
         // Source description

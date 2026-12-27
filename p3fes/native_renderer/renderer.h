@@ -6,6 +6,8 @@
 #include "mesh.h"
 
 #include <array>
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -73,6 +75,8 @@ enum class ScreenBlend : std::uint8_t
     // GS ALPHA_1 0x54: Cs * Ad + Cd * (1 - Ad). Ad is the frame buffer's alpha, which the game fills with an
     // alpha-only pass (see ScreenDrawState::alphaOnlyWrite) just before.
     DestinationAlpha,
+    // GS ALPHA_1 0x52: Cd - Cs * Ad (the dark haze at the edges of the screen, and other sprites that take light away)
+    DestinationAlphaSubtractive,
 };
 
 enum class ScreenDepthFunction : std::uint8_t
@@ -264,6 +268,15 @@ struct MeshDrawState
     std::vector<Matrix4> skinPalette;
 };
 
+// Video memory of an HD picture (p3fes_hd_textures.h). The loader's thread fills it; the renderer shows it once it is written and
+// frees it when neither the loader nor a picture under way needs it.
+struct HdMemory
+{
+    enum State : int { Writing, Written, Failed };
+    void *pixels = nullptr;
+    std::atomic<int> state{Writing};
+};
+
 class Renderer
 {
 public:
@@ -330,6 +343,10 @@ public:
     virtual void clear(ClearColor clear, bool colorBuffer, bool depthBuffer) = 0;
     virtual void drawMesh(MeshId id, const Matrix4 &model, const MeshDrawState &state = {}) = 0;
     void drawMesh(MeshId id) { drawMesh(id, kIdentityMatrix, {}); }
+    // Around drawMesh calls that follow each other and draw the same mesh (`count` of them): petals, leaves, sparks. A
+    // backend may put them into one draw. Nothing else is drawn or changed between the two calls.
+    virtual void beginCopies(MeshId id, std::size_t count) { (void)id; (void)count; }
+    virtual void endCopies() {}
     // Transient world-space lines (RenderWare Im3D/debug/effect paths). The
     // vertex vector is already expanded as pairs, so no persistent GPU mesh is
     // required and callers can submit short-lived line batches cheaply.
@@ -344,6 +361,26 @@ public:
                                  std::string_view textureName = {},
                                  const ScreenDrawState &state = {}) = 0;
     virtual void endFrame() = 0;
+    // HD pictures for screen draws (p3fes_hd_textures.h). The uploaded texture stays, and mesh draws always use that one.
+    // beginHdTexture: memory for 2x as large a picture as DXT5 blocks in the GPU's order; null when too little is free or the
+    // texture is gone. With `ahead` the texture need not be there yet, but more has to stay free; forgetHdAhead takes one back whose
+    // texture never came. placeHdSmall: a picture of up to 64x64 as rows of DXT5 blocks, 2x, with a block more on every side.
+    struct HdUse { unsigned large = 0u, pages = 0u, evictions = 0u; std::size_t bytes = 0u; };
+    virtual std::shared_ptr<HdMemory> beginHdTexture(std::string_view name, std::uint32_t width, std::uint32_t height, bool ahead = false)
+    {
+        (void)name; (void)width; (void)height; (void)ahead;
+        return nullptr;
+    }
+    virtual void forgetHdAhead(std::string_view name) { (void)name; }
+    virtual bool placeHdSmall(std::string_view name, std::uint32_t width, std::uint32_t height, const std::uint8_t *blocks)
+    {
+        (void)name; (void)width; (void)height; (void)blocks;
+        return false;
+    }
+    enum class HdState { None, Coming, There };
+    virtual HdState hdState(std::string_view name) const { (void)name; return HdState::None; }
+    virtual void setHdForScreen(bool on) { (void)on; } // for the screen draws that follow
+    virtual HdUse hdUse() const { return {}; }
     // P3FES_RESOURCE_DIAG: the backend's own timing counters since the last call, as printable lines
     // (empty when it keeps none). Host thread only.
     virtual std::string drainDiagReport() { return {}; }

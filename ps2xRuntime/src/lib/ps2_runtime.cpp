@@ -1,3 +1,9 @@
+#if defined(PLATFORM_VITA)
+#include "ps2_game_rounding.h"
+#include <map>
+#include <cstdint>
+extern "C" void vglSetVDMBufferSize(uint32_t size);
+#endif
 #include "ps2_runtime.h"
 #include "runtime/gs/gs_pcsx2.h"
 #include "runtime/gs/gs_host_present.h" // the host's private consumer.
@@ -143,6 +149,9 @@ namespace
         ps2sound::PipeConfig config;
         if (const char *v = std::getenv("PS2X_AUDIO_STRETCH"); v && v[0] == '0')
             config.stretch = false;
+#if defined(PLATFORM_VITA)
+        config.target_ms = 100.0; // see ps2AudioOnVBlank
+#endif
         return config;
     }
     ps2sound::SoundPipe g_soundPipe{makePipeConfig()};
@@ -252,6 +261,29 @@ void ps2AudioOnVBlank()
         const size_t frames = source->drainAudio(buffer.data(), 8192u, SIZE_MAX);
         if (frames == 0u)
             break;
+#if defined(PLATFORM_VITA)
+        // Nothing waits for the sound here, so what piles up while the game loads would delay every later effect
+        // (0.34 s after booting). Quiet blocks steer the queue: left out above 140 ms, repeated below 80 ms, which keeps
+        // a reserve for short hitches. Above 260 ms any block is left out.
+        const double queued = g_soundPipe.queued_ms();
+        if (queued > 140.0 || queued < 80.0)
+        {
+            const bool quiet = std::all_of(buffer.begin(), buffer.begin() + static_cast<std::ptrdiff_t>(frames * 2u),
+                                           [](int16_t s) { return s > -48 && s < 48; });
+            if ((quiet && queued > 140.0) || queued > 260.0)
+            {
+                g_soundPipe.note_unheard(static_cast<std::int64_t>(frames));
+                if (frames < 8192u)
+                    break;
+                continue;
+            }
+            if (quiet && queued < 80.0)
+            {
+                g_soundPipe.push(buffer.data(), frames, now);
+                g_soundPipe.note_unheard(-static_cast<std::int64_t>(frames));
+            }
+        }
+#endif
         g_soundPipe.push(buffer.data(), frames, now);
         if (frames < 8192u)
             break;
@@ -327,6 +359,7 @@ struct ProgramHeader
 
 namespace
 {
+    ps2x::GuestHeap *g_heapToReport = nullptr;
     constexpr uint32_t kGuestHeapDefaultBase = 0x00100000u;
     constexpr uint32_t kGuestHeapDefaultAlignment = 16u;
     constexpr uint32_t kGuestHeapSafetyPad = 0x1000u;
@@ -630,8 +663,17 @@ PS2Runtime::PS2Runtime()
     m_iopHost = std::make_unique<PS2IopHostAdapter>(*this);
     m_iopSubsystem = std::make_unique<ps2x::iop::IopSubsystem>(*m_iopHost);
     // PS2X_IOP_THREAD=1: the IOP runs on its own thread (ps2_iop_host.cpp); otherwise this stays inert.
-    m_iopHost->configureIopThread([this](uint64_t eeCycles)
-                                  { m_iopSubsystem->runEeCycles(eeCycles); });
+    m_iopHost->configureIopThread(
+        [this](uint64_t eeCycles) { m_iopSubsystem->runEeCycles(eeCycles); },
+        [this](const Ps2IopPostedDma::Transfer &dma) // what sceSifSetDma would have done at the call
+        {
+            ps2x::iop::SifTransfer transfer{ps2x::iop::SifTransferKind::SetDma, ps2x::iop::SifTransferPhase::BeforeCopy,
+                                            dma.source, dma.destination, static_cast<uint32_t>(dma.bytes.size())};
+            m_iopSubsystem->onSifTransfer(transfer);
+            (void)m_iopSubsystem->writeMemory(dma.destination, dma.bytes.data(), dma.bytes.size());
+            transfer.phase = ps2x::iop::SifTransferPhase::AfterCopy;
+            m_iopSubsystem->onSifTransfer(transfer);
+        });
 
     m_eeScheduler = std::make_unique<EeScheduler>(*this);
 
@@ -767,6 +809,12 @@ ps2x::iop::RpcResult PS2Runtime::handleIopRpc(uint8_t *rdram, R5900Context *ctx,
     ps2_perf::Scope perf(ps2_perf::Bucket::Iop);
     auto sync = m_iopHost->syncIop(PS2IopHostAdapter::IopSyncKind::Rpc);
     return m_iopSubsystem->handleRpc(request);
+}
+
+bool PS2Runtime::postIopSifTransfer(uint32_t source, uint32_t destination, std::vector<uint8_t> &bytes)
+{
+    // Not where a service answers inside the transfer (the DTX stand-in, used without the game's own IOP driver)
+    return m_iopHost->iopThreaded() && !m_iopSubsystem->sifTransfersWatched() && m_iopHost->postSifTransfer(source, destination, bytes);
 }
 
 void PS2Runtime::notifyIopSifTransfer(uint8_t *rdram, const ps2x::iop::SifTransfer &transfer)
@@ -978,6 +1026,14 @@ bool PS2Runtime::initialize(const char *title)
         }
 
 #if defined(PLATFORM_VITA)
+        // GXM's ring of drawing commands (128 KB). The console waits when it is full; Vita3K writes over commands it has not
+        // read yet ("Unimplemented command opcode") and dies. Test builds in the emulator ask for a larger one.
+        if (const char *vdm = std::getenv("P3FES_VDM_KB"))
+            if (const int kb = std::atoi(vdm); kb >= 128 && kb <= 8192)
+            {
+                vglSetVDMBufferSize(static_cast<uint32_t>(kb) * 1024u);
+                std::fprintf(stderr, "[vita] GXM command ring %d KB\n", kb);
+            }
         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title); // raylib vita does not support audio
 #else
         SetConfigFlags(FLAG_WINDOW_RESIZABLE);
@@ -1493,11 +1549,14 @@ extern "C" { int ps2x_vita_game_thread = 0; }
 // Forcing every call through the dispatcher instead is not an option on the
 // console: it dropped the game to one vblank per second.
 std::atomic<uint32_t> g_ps2EeSampleCurrent{0u};
+// False: the sampler, the per-draw timers and their lines rest (ps2SetMeasuring), whatever the environment asks for.
+std::atomic<bool> g_ps2Measuring{true};
 extern std::atomic<uint64_t> g_ps2FrameSeq; // EeScheduler.cpp (PS2X_FRAME_HIST=1)
 namespace ps2_ee_sample
 {
     std::atomic<uint32_t> &g_current = g_ps2EeSampleCurrent;
     std::unordered_set<uint32_t> g_nativeTargets; // filled during startup registration
+    std::atomic<const R5900Context *> g_context{nullptr}; // the context of the last dispatched call
 
     bool enabled() noexcept
     {
@@ -1512,6 +1571,10 @@ namespace ps2_ee_sample
     void samplerLoop()
     {
         std::unordered_map<uint32_t, uint32_t> counts;
+        // PS2X_EE_SAMPLE_CALLERS=n: also the n commonest pairs of function and return address ($ra), which names the
+        // caller of a leaf function or native replacement. For others $ra may belong to a call they made themselves.
+        static const size_t callerTop = [] { const char *v = std::getenv("PS2X_EE_SAMPLE_CALLERS"); return v ? static_cast<size_t>(std::strtoul(v, nullptr, 0)) : 0u; }();
+        std::unordered_map<uint64_t, uint32_t> callers;
         uint32_t total = 0u;
         auto next = std::chrono::steady_clock::now();
         // PS2X_EE_SAMPLE_FRAMES=<ms> (with PS2X_FRAME_HIST=1): also one [ee-frame] line per game frame whose samples
@@ -1523,6 +1586,16 @@ namespace ps2_ee_sample
         uint32_t frameSamples = 0u, frameWait = 0u;
         for (;;)
         {
+            if (!g_ps2Measuring.load(std::memory_order_relaxed))
+            {
+                counts.clear();
+                callers.clear();
+                frameCounts.clear();
+                total = frameSamples = frameWait = 0u;
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                next = std::chrono::steady_clock::now();
+                continue;
+            }
             next += std::chrono::milliseconds(1);
             std::this_thread::sleep_until(next);
             if (frameListMs != 0u)
@@ -1549,7 +1622,10 @@ namespace ps2_ee_sample
                 ++frameSamples;
                 if (cur >= 0xFFFFFF00u) ++frameWait; else ++frameCounts[cur];
             }
-            ++counts[g_current.load(std::memory_order_relaxed)];
+            const uint32_t sampled = g_current.load(std::memory_order_relaxed);
+            ++counts[sampled];
+            if (const R5900Context *context = callerTop != 0u ? g_context.load(std::memory_order_relaxed) : nullptr)
+                ++callers[(static_cast<uint64_t>(sampled & ~3u) << 32) | getRegU32(context, 31)];
             if (++total < 5000u)
                 continue;
             std::vector<std::pair<uint32_t, uint32_t>> sorted(counts.begin(), counts.end());
@@ -1568,6 +1644,15 @@ namespace ps2_ee_sample
             for (size_t i = 0; i < sorted.size() && i < top; ++i)
                 std::fprintf(stderr, "[ee-sample] pc=%08X n=%u%s\n", sorted[i].first & ~3u, sorted[i].second,
                              (sorted[i].first & 1u) != 0u ? " native" : "");
+            if (callerTop != 0u)
+            {
+                std::vector<std::pair<uint64_t, uint32_t>> pairs(callers.begin(), callers.end());
+                std::sort(pairs.begin(), pairs.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+                for (size_t i = 0; i < pairs.size() && i < callerTop; ++i)
+                    std::fprintf(stderr, "[ee-caller] pc=%08X ra=%08X n=%u\n", static_cast<uint32_t>(pairs[i].first >> 32),
+                                 static_cast<uint32_t>(pairs[i].first), pairs[i].second);
+                callers.clear();
+            }
             counts.clear();
             total = 0u;
         }
@@ -2147,7 +2232,7 @@ extern "C" int ps2x_vita_pmu_read_fast(uint32_t *instr, uint32_t *cycles);
         mask |= 2u; // traceGuestBranch resolves g_callTraceSetting itself on its first call
     else
         g_callTraceSetting.store(0u, std::memory_order_relaxed);
-    if (ps2_ee_sample::enabled())
+    if (ps2_ee_sample::enabled() && g_ps2Measuring.load(std::memory_order_relaxed))
         mask |= 4u;
     if (std::getenv("PS2X_DCALL_DIAG") != nullptr)
         mask |= 8u;
@@ -2163,6 +2248,12 @@ extern "C" int ps2x_vita_pmu_read_fast(uint32_t *instr, uint32_t *cycles);
     }
     g_dispatchDiagMask.store(mask, std::memory_order_relaxed);
     return mask;
+}
+
+void ps2SetMeasuring(bool on)
+{
+    g_ps2Measuring.store(on, std::memory_order_relaxed);
+    g_dispatchDiagMask.store(2u, std::memory_order_relaxed); // worked out again at the next call
 }
 
 bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
@@ -2298,6 +2389,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
         if ((diagMask & 4u) != 0u)
         {
             ps2_ee_sample::Scope sampleScope(targetPc);
+            ps2_ee_sample::g_context.store(ctx, std::memory_order_relaxed);
             targetFn(rdram, ctx, this);
         }
         else
@@ -2585,6 +2677,9 @@ void PS2Runtime::resetGuestHeapLocked(uint32_t guestBase, uint32_t guestLimit)
     if (!m_guestHeap)
     {
         m_guestHeap = std::make_unique<ps2x::GuestHeap>();
+        g_heapToReport = m_guestHeap.get();
+        const char *large = std::getenv("P3FES_HEAP_LARGE_KB");
+        m_guestHeap->setLarge(static_cast<uint32_t>(large ? std::atoi(large) : 64) * 1024u);
     }
     m_guestHeap->reset(base, limit); // one free block [base, limit), none when limit <= base
 
@@ -2606,6 +2701,20 @@ void PS2Runtime::ensureGuestHeapInitializedLocked()
 }
 
 // Block bookkeeping lives in ps2x::GuestHeap (guest_heap.h): address-ordered first fit, O(log n) per operation.
+namespace
+{
+// P3FES_HEAP_TRACE=<file>: every request to the game's memory as four words (1 new: size, alignment, address; 2 free: address;
+// 3 other size: address, size, new address), to try other ways of placing the blocks on a real run.
+void traceHeap(uint32_t kind, uint32_t a, uint32_t b, uint32_t c)
+{
+    static FILE *file = [] { const char *path = std::getenv("P3FES_HEAP_TRACE"); return path && *path ? std::fopen(path, "ab") : nullptr; }();
+    if (!file)
+        return;
+    const uint32_t words[4] = {kind, a, b, c};
+    std::fwrite(words, sizeof(words), 1u, file);
+}
+}
+
 uint32_t PS2Runtime::allocateGuestBlockLocked(uint32_t size, uint32_t alignment)
 {
     if (!m_guestHeap)
@@ -2613,6 +2722,7 @@ uint32_t PS2Runtime::allocateGuestBlockLocked(uint32_t size, uint32_t alignment)
         return 0u;
     }
     const uint32_t addr = m_guestHeap->allocate(size, alignment);
+    traceHeap(1u, size, alignment, addr);
     if (addr != 0u)
     {
         m_guestHeapEnd = std::max(m_guestHeapEnd, m_guestHeap->highWater());
@@ -2624,6 +2734,7 @@ void PS2Runtime::freeGuestBlockLocked(uint32_t guestAddr)
 {
     if (m_guestHeap)
     {
+        traceHeap(2u, guestAddr & PS2_RAM_MASK, 0u, 0u);
         m_guestHeap->free(guestAddr & PS2_RAM_MASK); // unknown / already freed addresses are ignored
     }
 }
@@ -2638,6 +2749,70 @@ void PS2Runtime::configureGuestHeap(uint32_t guestBase, uint32_t guestLimit)
     }
     m_guestHeapSuggestedBase = normalizedBase;
     resetGuestHeapLocked(normalizedBase, guestLimit);
+}
+
+// For the log of the test tools (p3fes_debug_warp.cpp). Game thread. One line, or with `list` also who holds the memory: the game's own
+// allocator (0x103DA0) puts size, serial number and a name in front of each block.
+void ps2xReportGuestHeap(const uint8_t *ram, bool list)
+{
+    if (!g_heapToReport)
+        return;
+    struct Group { uint32_t count = 0u, bytes = 0u, oldest = ~0u, newest = 0u; };
+    std::map<std::pair<std::string, uint32_t>, Group> groups;
+    uint32_t used = 0u, freeBytes = 0u, largest = 0u, blocks = 0u, holes = 0u;
+    const auto word = [&](uint32_t a) { uint32_t v; std::memcpy(&v, ram + a, 4u); return v; };
+    g_heapToReport->each([&](uint32_t address, uint32_t size, bool isFree) {
+        if (isFree)
+        {
+            freeBytes += size;
+            largest = std::max(largest, size);
+            ++holes;
+            return;
+        }
+        used += size;
+        ++blocks;
+        if (!list)
+            return;
+        const uint32_t inner = word(address), name = word(address + 12u);
+        std::string who = "?";
+        uint32_t serial = 0u;
+        if (((inner + 0x10u + 15u) & ~15u) == size)
+        {
+            serial = word(address + 8u);
+            who = name >= 0x100000u && name < PS2_RAM_SIZE - 64u ? std::string(reinterpret_cast<const char *>(ram + name), strnlen(reinterpret_cast<const char *>(ram + name), 40u)) : "-";
+        }
+        Group &group = groups[{who, size}];
+        ++group.count;
+        group.bytes += size;
+        group.oldest = std::min(group.oldest, serial);
+        group.newest = std::max(group.newest, serial);
+    });
+    std::fprintf(stderr, "[guest-heap] used %u KB in %u blocks, free %u KB in %u pieces, largest %u KB\n", used >> 10u, blocks, freeBytes >> 10u, holes, largest >> 10u);
+    std::vector<std::pair<std::pair<std::string, uint32_t>, Group>> order(groups.begin(), groups.end());
+    std::sort(order.begin(), order.end(), [](const auto &a, const auto &b) { return a.second.bytes > b.second.bytes; });
+    for (size_t i = 0u; i < order.size() && i < 80u; ++i)
+        std::fprintf(stderr, "[guest-heap] %8u bytes: %u x %u %s, numbers %u to %u\n", order[i].second.bytes, order[i].second.count, order[i].first.second,
+                     order[i].first.first.c_str(), order[i].second.oldest, order[i].second.newest);
+    if (!list)
+        return;
+    // What cuts the free memory in pieces: every free piece from 128 KB on, and the blocks on both sides of it.
+    struct Block { uint32_t address = 0u, size = 0u, serial = 0u; };
+    Block before;
+    uint32_t hole = 0u, holeSize = 0u;
+    g_heapToReport->each([&](uint32_t address, uint32_t size, bool isFree) {
+        if (isFree)
+        {
+            hole = address;
+            holeSize = size;
+            return;
+        }
+        const Block now{address, size, ((word(address) + 0x1Fu) & ~15u) == size ? word(address + 8u) : 0u};
+        if (holeSize >= 0x20000u)
+            std::fprintf(stderr, "[guest-heap] hole %06X %5u KB, below %06X %u bytes number %u, above %06X %u bytes number %u\n", hole, holeSize >> 10u,
+                         before.address, before.size, before.serial, now.address, now.size, now.serial);
+        holeSize = 0u;
+        before = now;
+    });
 }
 
 uint32_t PS2Runtime::guestMalloc(uint32_t size, uint32_t alignment)
@@ -2696,6 +2871,7 @@ uint32_t PS2Runtime::guestRealloc(uint32_t guestAddr, uint32_t newSize, uint32_t
 
     // Shrinks/grows in place when possible (grow only into an adjacent free block), otherwise moves.
     const ps2x::GuestHeap::ReallocResult res = m_guestHeap->reallocate(guestAddr & PS2_RAM_MASK, newSize, alignment);
+    traceHeap(3u, guestAddr & PS2_RAM_MASK, newSize, res.addr);
     if (res.addr == 0u)
     {
         return 0u; // unknown address or no room: the old block stays valid
@@ -3271,6 +3447,11 @@ void PS2Runtime::run()
         ps2x_vita_pmu_init_game_thread(); // PS2X_VITA_PMU=1: PMU counters of this thread
 #endif
 #endif
+        {
+            const char *nearest = std::getenv("P3FES_ROUND_NEAREST");
+            ps2_game_rounding::g_cutOff = !(nearest && *nearest == '1');
+            ps2_game_rounding::keep();
+        }
         try
         {
             m_eeScheduler->reset(m_memory.getRDRAM(), m_cpuContext);

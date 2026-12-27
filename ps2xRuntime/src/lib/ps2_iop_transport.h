@@ -44,6 +44,12 @@ public:
         }
     }
 
+    // True: the copy and its notifications happen on the IOP's side in its own time, the caller is done.
+    [[nodiscard]] static bool postTransfer(PS2Runtime *runtime, uint32_t source, uint32_t destination, std::vector<uint8_t> &bytes)
+    {
+        return runtime && runtime->postIopSifTransfer(source, destination, bytes);
+    }
+
     static void reset(PS2Runtime *runtime)
     {
         if (runtime)

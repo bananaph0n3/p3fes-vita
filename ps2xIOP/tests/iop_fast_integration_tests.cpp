@@ -18,7 +18,14 @@ namespace
     using iop_test::Host;
     using ps2x::iop::IopSubsystem;
 
-    void setEnv(const char *name, const char *value) { setenv(name, value, 1); }
+    void setEnv(const char *name, const char *value)
+    {
+#ifdef _WIN32
+        _putenv_s(name, value);
+#else
+        setenv(name, value, 1);
+#endif
+    }
 
     struct Asm
     {

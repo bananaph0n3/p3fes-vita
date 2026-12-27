@@ -4,12 +4,52 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <thread>
+#include <psp2/io/stat.h>
 #include <psp2/kernel/threadmgr.h>
 
 // Vita launchers do not supply a shell environment. Read the same runtime
 // switches used on desktop before any of their function-local caches initialize.
 // This also lets Vita3K boot tests change diagnostics without relinking the game.
+namespace
+{
+// ux0:data/p3fes/bot/log/<name>-<n>.log, the first number that is free
+std::string freeBotLog(const char *name)
+{
+    sceIoMkdir("ux0:data/p3fes/bot", 0777);
+    sceIoMkdir("ux0:data/p3fes/bot/log", 0777);
+    std::string path;
+    SceIoStat stat;
+    for (int n = 1; n < 1000; ++n)
+    {
+        path = "ux0:data/p3fes/bot/log/" + std::string(name) + "-" + std::to_string(n) + ".log";
+        if (sceIoGetstat(path.c_str(), &stat) < 0)
+            break;
+    }
+    return path;
+}
+char g_stdoutBuffer[64 * 1024];
+char g_stderrBuffer[256 * 1024];
+void openLog(const char *path)
+{
+    std::freopen(path, "a", stdout);
+    std::freopen(path, "a", stderr);
+    std::setvbuf(stdout, g_stdoutBuffer, _IOFBF, sizeof(g_stdoutBuffer));
+    std::setvbuf(stderr, g_stderrBuffer, _IOFBF, sizeof(g_stderrBuffer));
+}
+}
+
+// The story bot's log goes on in a file of its own for every day, so that finished days can be fetched while it plays.
+void ps2xVitaBotLog(int day)
+{
+    char name[16];
+    std::snprintf(name, sizeof(name), "day%03d", day);
+    std::fflush(stdout);
+    std::fflush(stderr);
+    openLog(freeBotLog(name).c_str());
+}
+
 void ps2xVitaConfigure()
 {
     if (FILE *config = std::fopen("ux0:data/p3fes/runtime.cfg", "r"))
@@ -46,14 +86,44 @@ void ps2xVitaConfigure()
         }
         std::fclose(config);
     }
+    // One start only: the story bot plays (test menu, or whoever put the file there), with its own memory card and logs.
+    // Whatever goes wrong, the next start from the home screen is the user's own game again.
+    const bool stops = [] { // "2": the list of saves
+        FILE *file = std::fopen("ux0:data/p3fes/bot/start.txt", "r");
+        const int first = file ? std::fgetc(file) : EOF;
+        if (file)
+            std::fclose(file);
+        return first == '2';
+    }();
+    if (std::remove("ux0:data/p3fes/bot/start.txt") == 0)
+    {
+        if (stops)
+            setenv("P3FES_BOT_STOPS", "1", 1);
+        setenv("P3FES_BOT_SESSION", "1", 1);
+        setenv("PS2X_MEMCARD1", stops ? "ux0:data/p3fes/bot/Stop.ps2" : "ux0:data/p3fes/bot/Mcd001.ps2", 1);
+        setenv("P3FES_WARP_LIVE", "1", 1);
+        setenv("P3FES_WARP_LOG", "1", 1);
+        setenv("PS2X_LOG_FILE", freeBotLog("start").c_str(), 1);
+        // From the title to the saved game, in tenths of a second since the first look at the buttons: START ends the opening,
+        // cross chooses. For 90 s, the console loads slower than the emulator.
+        std::string presses;
+        const auto press = [&](int tenths, const char *button) {
+            presses += (presses.empty() ? "" : ",") + std::to_string(tenths / 10) + "." + std::to_string(tenths % 10) + ":" + button + ":0.2";
+        };
+        for (int at = 40; at < 940; at += 25)
+        {
+            press(at, "START");
+            press(at + 12, "CROSS");
+        }
+        setenv("PS2X_PAD_SCRIPT", presses.c_str(), 1);
+    }
     if (const char *path = std::getenv("PS2X_LOG_FILE"); path && *path)
     {
         FILE *log = std::fopen(path, "w");
         if (!log)
             return;
         std::fclose(log);
-        std::freopen(path, "a", stdout);
-        std::freopen(path, "a", stderr);
+        openLog(path);
         // A line-buffered log writes to the memory card on every line, on the thread that prints:
         // 20-60 ms each time on the console. The render thread's 5-second status lines alone held
         // a frame on screen for four or more refreshes every few seconds. Buffer the log in memory
@@ -67,10 +137,6 @@ void ps2xVitaConfigure()
         }
         else
         {
-            static char stdoutBuffer[64 * 1024];
-            static char stderrBuffer[256 * 1024];
-            std::setvbuf(stdout, stdoutBuffer, _IOFBF, sizeof(stdoutBuffer));
-            std::setvbuf(stderr, stderrBuffer, _IOFBF, sizeof(stderrBuffer));
             std::thread([] {
                 sceKernelChangeThreadPriority(sceKernelGetThreadId(), 180);
                 sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), 0x10000); // core 0: not the game's

@@ -1,6 +1,7 @@
 #include "p3fes_native_movie.h"
 
 #if defined(PLATFORM_VITA)
+#include "p3fes_movie_watchdog.h"
 #include <raylib.h>
 #include <vitaGL.h>
 #include <psp2/avplayer.h>
@@ -47,6 +48,7 @@ std::array<SceGxmTexture *, kBuffers> g_descriptors{};
 std::array<void *, kBuffers> g_ownedPixels{};
 unsigned g_textureIndex = 0;
 uint64_t g_started = 0, g_firstFrame = 0, g_draws = 0;
+MovieWatchdog g_watchdog;
 uint32_t g_previousButtons = 0;
 
 void *allocate(void *, uint32_t alignment, uint32_t size)
@@ -272,6 +274,7 @@ bool openPlayer()
         return false;
     g_textureIndex = 0; g_firstFrame = 0; g_draws = 0;
     g_started = sceKernelGetProcessTimeWide();
+    g_watchdog.start(g_started);
     SceCtrlData pad{};
     sceCtrlPeekBufferPositiveExt2(0, &pad, 1);
     g_previousButtons = pad.buttons;
@@ -337,9 +340,15 @@ bool renderHostFrame()
         const char *value = std::getenv("P3FES_MOVIE_TEST_SKIP_SECONDS");
         return value ? std::clamp(std::atof(value), 0.0, 60.0) : 0.0;
     }();
-    if (g_firstFrame && testSkipSeconds > 0.0 &&
-        now - g_firstFrame >= static_cast<uint64_t>(testSkipSeconds * 1000000.0))
+    // The story bot on the console: the opening before the title goes at once, films of the story after five seconds (long enough to
+    // see in the log how they start).
+    static const bool bot = std::getenv("P3FES_BOT_SESSION") != nullptr;
+    static bool botOpening = bot;
+    const double skipSeconds = botOpening ? 1.0 : bot ? 5.0 : testSkipSeconds;
+    if (g_firstFrame && skipSeconds > 0.0 &&
+        now - g_firstFrame >= static_cast<uint64_t>(skipSeconds * 1000000.0))
     {
+        botOpening = false;
         std::fprintf(stderr, "[native-movie] test harness skip\n");
         closePlayer(Status::Finished);
         return true;
@@ -349,14 +358,15 @@ bool renderHostFrame()
         closePlayer(Status::Finished);
         return true;
     }
-    if ((!g_firstFrame && now - g_started > 10000000u) ||
-        (g_firstFrame && now - g_firstFrame > 300000000u))
-    {
-        closePlayer(Status::Failed);
-        return true;
-    }
     if (!got || !frame.pData)
     {
+        if (g_watchdog.expired(now))
+        {
+            std::fprintf(stderr, "[native-movie] timed out waiting for video after %llu draws\n",
+                         static_cast<unsigned long long>(g_draws));
+            closePlayer(Status::Failed);
+            return true;
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
         return true;
     }
@@ -378,6 +388,8 @@ bool renderHostFrame()
     glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
     glMatrixMode(GL_PROJECTION); glLoadIdentity(); glOrthof(0, 960, 544, 0, -1, 1);
     glMatrixMode(GL_MODELVIEW); glLoadIdentity();
+    // The whole picture, as large as it fits. (The opening mixes shots with and without black bars; its HD file has each shot laid
+    // out for the screen already.)
     const float scale = std::min(960.0f / width, 544.0f / height);
     const float w = width * scale, h = height * scale, x = (960 - w) * 0.5f, y = (544 - h) * 0.5f;
     glBegin(GL_TRIANGLE_STRIP);
@@ -390,6 +402,7 @@ bool renderHostFrame()
     glDisable(GL_TEXTURE_2D);
     EndDrawing();
     ++g_draws;
+    g_watchdog.onFrame(now);
     if (!g_firstFrame)
     {
         g_firstFrame = now;

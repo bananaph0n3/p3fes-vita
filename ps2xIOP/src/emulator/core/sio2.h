@@ -37,7 +37,11 @@ namespace ps2x::iop::detail
         [[nodiscard]] bool present() const noexcept { return m_present; }
         [[nodiscard]] const std::string &path() const noexcept { return m_path; }
 
-        void setAddress(uint32_t page) noexcept { m_address = page * RawPageSize; }
+        void setAddress(uint32_t page) noexcept
+        {
+            // Validate before multiplication. An invalid page must never wrap into the card header.
+            m_address = page < PageCount ? page * RawPageSize : ImageSize;
+        }
         void read(uint8_t *destination, size_t size);
         void write(const uint8_t *source, size_t size); // flash only turns bits from 1 to 0 (AND)
         void eraseBlock();                              // 16 pages from the current address

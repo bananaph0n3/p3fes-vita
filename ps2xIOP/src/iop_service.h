@@ -23,6 +23,15 @@ namespace ps2x::iop::detail
         virtual void reset(uint32_t stream) = 0;
     };
 
+    // Also implemented by a service whose onSifTransfer does something the EE may see right after the transfer. A class of
+    // its own: the other services need no rebuild for it.
+    class SifWatcher
+    {
+    public:
+        virtual ~SifWatcher() = default;
+        [[nodiscard]] virtual bool watchesSifTransfers() const = 0;
+    };
+
     class IopService
     {
     public:

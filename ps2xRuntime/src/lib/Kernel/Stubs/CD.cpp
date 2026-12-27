@@ -5,11 +5,132 @@
 #include "CD.h"
 #include "MPEG.h"
 #include "runtime/ee_scheduler.h"
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 
 namespace ps2_stubs
 {
     namespace
     {
+        // Background file reads for the CRI disc server. Its state machine (0x558138) starts a read with sceCdRead
+        // (return address 0x558258), then asks sceCdSync(1) on every later round whether it is done, as on a real
+        // drive. Answering "done" at once made the game thread sit through the memory card: up to 38 ms in one frame
+        // when a battle loads sounds and effects. Every other caller still reads in place. sceCdSync(1) waits a
+        // little, so that short reads finish in the same round and loading screens stay as fast.
+        // PS2X_CD_ASYNC=0 turns it off, PS2X_CD_ASYNC_WAIT_US sets that wait (default 1500).
+        class CdReader
+        {
+        public:
+            static CdReader &get()
+            {
+                static CdReader *reader = new CdReader; // never destroyed: the thread may outlive static storage
+                return *reader;
+            }
+            bool enabled() const { return enabled_; }
+            bool pending() const { return pending_; }
+
+            void submit(std::filesystem::path path, uint64_t offset, uint8_t *dst, size_t bytes)
+            {
+                finish();
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    path_ = std::move(path);
+                    offset_ = offset;
+                    dst_ = dst;
+                    bytes_ = bytes;
+                    busy_ = true;
+                }
+                ++reads_;
+                pending_ = true;
+                wake_.notify_one();
+            }
+
+            // True while the read is still running after the short wait.
+            bool poll()
+            {
+                if (!pending_)
+                    return false;
+                std::unique_lock<std::mutex> lock(mutex_);
+                if (!done_.wait_for(lock, std::chrono::microseconds(waitUs_), [this] { return !busy_; }))
+                {
+                    ++busyPolls_;
+                    return true;
+                }
+                collect();
+                return false;
+            }
+
+            // Waits for a running read. Called before anything else touches the drive.
+            void finish()
+            {
+                if (!pending_)
+                    return;
+                std::unique_lock<std::mutex> lock(mutex_);
+                if (busy_)
+                    ++fullWaits_;
+                done_.wait(lock, [this] { return !busy_; });
+                collect();
+            }
+
+        private:
+            CdReader()
+            {
+                const char *option = std::getenv("PS2X_CD_ASYNC");
+                enabled_ = !option || *option != '0';
+                if (const char *wait = std::getenv("PS2X_CD_ASYNC_WAIT_US"); wait && *wait)
+                    waitUs_ = std::clamp(std::atoi(wait), 0, 20000);
+                const char *diag = std::getenv("P3FES_RESOURCE_DIAG");
+                log_ = diag && *diag == '1';
+                if (enabled_)
+                    std::thread([this] { run(); }).detach();
+            }
+
+            void collect() // on the game thread, with the lock
+            {
+                pending_ = false;
+                g_lastCdError = ok_ ? 0 : -1;
+                if (log_ && reads_ % 200u == 0u)
+                    std::fprintf(stderr, "[ee-cd] background reads=%llu busy-polls=%llu full-waits=%llu slowest-ms=%.1f\n",
+                                 static_cast<unsigned long long>(reads_), static_cast<unsigned long long>(busyPolls_),
+                                 static_cast<unsigned long long>(fullWaits_), slowestMs_);
+            }
+
+            void run()
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                for (;;)
+                {
+                    wake_.wait(lock, [this] { return busy_; });
+                    lock.unlock();
+                    const auto start = std::chrono::steady_clock::now();
+                    const bool ok = readHostRange(path_, offset_, dst_, bytes_);
+                    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+                    lock.lock();
+                    ok_ = ok;
+                    slowestMs_ = std::max(slowestMs_, ms);
+                    busy_ = false;
+                    done_.notify_all();
+                }
+            }
+
+            std::mutex mutex_;
+            std::condition_variable wake_, done_;
+            std::filesystem::path path_;
+            uint64_t offset_ = 0u;
+            uint8_t *dst_ = nullptr;
+            size_t bytes_ = 0u;
+            bool busy_ = false, ok_ = true;
+            double slowestMs_ = 0.0;
+            // game thread only
+            bool enabled_ = false, log_ = false, pending_ = false;
+            int waitUs_ = 1500;
+            uint64_t reads_ = 0u, busyPolls_ = 0u, fullWaits_ = 0u;
+        };
+
+        constexpr uint32_t kDvciReadReturn = 0x00558258u;
+
         constexpr uint32_t kCdStreamBlocking = 1u;
         constexpr uint32_t kDvdSectorsPerSecondX1 = 675u;
         constexpr uint32_t kDvdSectorsPerSecondX4 = kDvdSectorsPerSecondX1 * 4u;
@@ -247,6 +368,21 @@ namespace ps2_stubs
         };
 
         CdReadArgs selected{a0, a1, a2, "a0/a1/a2"};
+        CdReader &reader = CdReader::get();
+        reader.finish();
+        if (reader.enabled() && getRegU32(ctx, 31) == kDvciReadReturn)
+        {
+            const uint32_t offset = a2 & PS2_RAM_MASK;
+            const size_t bytes = clampReadBytes(a1, offset);
+            CdFileEntry entry;
+            if (bytes != 0u && findRegisteredCdFileForLbn(a0, entry))
+            {
+                reader.submit(entry.hostPath, static_cast<uint64_t>(a0 - entry.baseLbn) * kCdSectorSize, rdram + offset, bytes);
+                g_cdStreamingLbn = a0 + a1;
+                setReturnS32(ctx, 1);
+                return;
+            }
+        }
         bool ok = tryRead(selected);
         {
             // Debug aid: PS2X_CD_LOG=1 logs each EE-side sceCdRead (primary decode).
@@ -344,12 +480,20 @@ namespace ps2_stubs
 
     void sceCdSync(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        setReturnS32(ctx, 0); // 0 = completed/not busy
+        // 0 = completed, 1 = busy. Mode 1 only asks, every other mode waits.
+        if (getRegU32(ctx, 4) == 1u)
+        {
+            setReturnS32(ctx, CdReader::get().poll() ? 1 : 0);
+            return;
+        }
+        CdReader::get().finish();
+        setReturnS32(ctx, 0);
     }
 
     void sceCdGetError(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        setReturnS32(ctx, g_lastCdError);
+        // The disc server also asks this on every round of a running read (0x557FE8): no error so far.
+        setReturnS32(ctx, CdReader::get().pending() ? 0 : g_lastCdError);
     }
 
     void sceCdRI(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -369,6 +513,7 @@ namespace ps2_stubs
 
     void sceCdBreak(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        CdReader::get().finish();
         setReturnS32(ctx, 1);
     }
 
@@ -486,6 +631,7 @@ namespace ps2_stubs
 
     void sceCdReadChain(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        CdReader::get().finish();
         uint32_t chainAddr = getRegU32(ctx, 4);
         bool ok = true;
 

@@ -14,20 +14,57 @@
 #include <set>
 #include "game_overrides.h"
 #include "p3fes_native_present.h"
+#include "p3fes_hd_textures.h"
 #include "p3fes_native_movie.h"
+#include "../gs/gs_draw_control.h"
 #include "p3fes_native_raster_lifecycle.h"
+#include "p3fes_native_effects.h"
 #include "p3fes_native_texture_access.h"
 #include "p3fes_native_camera.h"
 #include "p3fes_native_bgm_hooks.h"
 #include "p3fes_native_math.h"
 #include "p3fes_native_rw_math.h"
 #include "p3fes_native_hanim.h"
+#include "p3fes_native_haze.h"
+#include "p3fes_native_adx_decode.h"
+#include "p3fes_native_user_data.h"
+#include "p3fes_native_setup.h"
+#include "p3fes_native_battle.h"
+#include "p3fes_native_collision.h"
+#include "p3fes_native_frames.h"
+#include "p3fes_native_packets.h"
+#include "p3fes_native_visibility.h"
+#include "p3fes_pose_epoch.h"
+#include "p3fes_native_draw_lists.h"
+#include "p3fes_double_math.h"
+#include "p3fes_native_characters.h"
+#include "p3fes_native_shadows.h"
+#include "p3fes_native_rooms.h"
+#include "p3fes_native_floors.h"
+#include "p3fes_native_streams.h"
+#include "p3fes_native_outlines.h"
+#include "p3fes_native_geometry.h"
+#include "p3fes_native_haze_life.h"
+#include "p3fes_native_shapes.h"
+#include "p3fes_native_glyphs.h"
+#include "p3fes_native_panels.h"
+#include "p3fes_native_overlays.h"
+#include "p3fes_native_loading.h"
+#include "p3fes_rt2d.h"
+#include "p3fes_raster_decode.h"
+#include "p3fes_native_model_matrices.h"
 #include "p3fes_native_frame_cuts.h"
 #include "p3fes_native_ui.h"
 #include "p3fes_native_ymisc.h"
+#include "p3fes_party_control.h"
+#include "p3fes_config_menu.h"
 #include "p3fes_debug_warp.h"
 #include "p3fes_im2d_depth.h"
+#include "p3fes_im2d_vertex.h"
 #include "p3fes_renderware_projection.h"
+#if defined(PLATFORM_VITA)
+#include "p3fes_shadow_receiver.h"
+#endif
 #include "p3fes_guest_math_helper.h"
 #if defined(PS2X_P3FES_FRAME_TRACE)
 #include "p3fes_frame_trace.h"
@@ -38,6 +75,7 @@
 #include "runtime/ps2_perf.h"
 #if !defined(__ANDROID__)
 #include "native_renderer/renderer.h"
+#include "p3fes_mesh_decode.h"
 #include "native_renderer/skinning.h"
 #include "native_renderer/lighting.h"
 #include "runtime/gs/ps2_gs_memory.h"
@@ -64,11 +102,17 @@
 extern "C" int ps2x_vita_present_software_frame_rgba(const uint8_t *rgba, unsigned width, unsigned height);
 #endif
 
+extern std::atomic<bool> g_ps2Measuring; // ps2_runtime.cpp
+extern std::atomic<bool> g_ps2CompactTextures; // p3fes_debug_warp.cpp
+extern std::atomic<uint32_t> g_ps2FrameRelease; // EeScheduler.cpp: number of the game frame
+
 namespace
 {
     // The ELF map names this sub_00490860; its instructions dispatch a pipeline
     // selected from atomic+0x6C or the global RenderWare state.
     constexpr uint32_t kRpAtomicRender = 0x00490860u;
+    constexpr uint32_t kRpGeometryDestroy = 0x00493B60u;
+    constexpr uint32_t kGeometryRefCountOffset = 0x0Eu;
     constexpr uint32_t kRwFrameGetLtm = 0x004CB2F0u;
     constexpr uint32_t kSectorDefaultRenderCallBack = 0x00499B90u;
     constexpr uint32_t kAtomicFlagsOffset = 0x02u;
@@ -291,9 +335,9 @@ namespace
 #if defined(PLATFORM_VITA)
     extern "C" __attribute__((weak)) int ps2x_vita_pmu_read_fast(uint32_t *instr, uint32_t *cycles);
 #endif
-    int hookTimeMode()
+    int &hookTimeMode()
     {
-        static const int mode = [] { const char *v = std::getenv("P3FES_HOOK_TIME"); return v && *v >= '1' && *v <= '2' ? *v - '0' : 0; }();
+        static int mode = [] { const char *v = std::getenv("P3FES_HOOK_TIME"); return v && *v >= '1' && *v <= '2' ? *v - '0' : 0; }();
         return mode;
     }
     bool hookTimeEnabled() { return hookTimeMode() != 0; }
@@ -612,6 +656,7 @@ namespace
     using p3fes::native_renderer::TextureData;
     using p3fes::native_renderer::Vertex;
 
+    extern "C" uint32_t ps2xFrameAgeUs(); // EeScheduler.cpp: microseconds since this game frame's work began
     extern "C" uint64_t ps2xFrameHistNowUs();               // EeScheduler.cpp (0 unless PS2X_FRAME_HIST / PS2X_STALL_DIAG)
     extern "C" void ps2xFrameHistNoteHash(uint64_t startUs);    // EeScheduler.cpp: time of one content-hash check
     extern "C" void ps2xFrameHistNoteDynamic(uint64_t startUs); // EeScheduler.cpp: time of one dynamic-geometry rebuild
@@ -637,6 +682,18 @@ namespace
     };
     DefinedMeshSlot g_definedMeshCache[256];
 
+    // The game reuses the memory of a destroyed geometry (another room, another model), so an address alone does not
+    // name a mesh: bits 48..61 of the id count how often that address was retired. Bits 62 and 63 mark transient and
+    // sector meshes, and guest addresses stay below 2^25.
+    std::unordered_map<uint32_t, uint32_t> g_geometryGenerations;
+    uint64_t g_retiredGeometryMeshes = 0u;
+    MeshId geometryMeshId(uint32_t geometry, uint32_t morphIndex)
+    {
+        const auto found = g_geometryGenerations.find(geometry);
+        const uint64_t generation = found != g_geometryGenerations.end() ? found->second : 0u;
+        return (generation << 48u) | (static_cast<MeshId>(geometry) << 16u) | (morphIndex & 0xFFFFu);
+    }
+
     DefinedMeshInfo describeMesh(const MeshData &mesh)
     {
         DefinedMeshInfo info;
@@ -645,14 +702,7 @@ namespace
         info.skinned = true;
         info.boneCount = mesh.boneCount;
         // Same test as the renderers' skip condition (weight not > 0, or not finite, or out of range).
-        for (const Vertex &vertex : mesh.vertices)
-            for (unsigned j = 0u; j < 4u; ++j)
-            {
-                const float weight = vertex.weights[j];
-                const uint32_t bone = vertex.bones[j];
-                if (weight > 0.0f && std::isfinite(weight) && bone < mesh.boneCount)
-                    info.usedBones[bone >> 5u] |= 1u << (bone & 31u);
-            }
+        p3fes_mesh_decode::usedBones(mesh.vertices, mesh.boneCount, info.usedBones);
         return info;
     }
     // P3FES_DYNAMIC_GEOMETRY=0 turns the tracking off (the cached first decode is drawn forever, as before).
@@ -708,8 +758,41 @@ namespace
     {
         p3fes_native_rasters::Version version;
         std::string textureName;
+        bool ahead = false;  // made before any draw asked for it (prepareTexturesAhead): checked at the first one
+        uint64_t source = 0; // p3fes_raster_decode::sourceHash of what it was made from
+        uint32_t bytes = 0;
     };
     std::unordered_map<uint32_t, NativeRasterResource> g_nativeRasterResources;
+    // What the draws of this frame had to build first (textures, meshes): one [p3fes-first] line for a frame in which
+    // that took over 4 ms. Times only with PS2X_FRAME_HIST=1.
+    struct FirstUse
+    {
+        uint64_t textureUs = 0, meshUs = 0, checkUs = 0;
+        uint32_t textures = 0, textureKb = 0, meshes = 0, vertices = 0, triangles = 0, checked = 0, meshesReady = 0;
+    };
+    FirstUse g_firstUse;
+    struct AheadCounts
+    {
+        uint32_t made = 0, used = 0, changed = 0, unused = 0, frames = 0, late = 0, rewritten = 0, locked = 0, other = 0, bytes = 0; // bytes: made and not drawn yet
+        uint64_t us = 0;
+    };
+    AheadCounts g_ahead;
+    // Meshes decoded before their first draw (prepareMeshesAhead), by geometry; checked at that draw.
+    struct MeshAhead
+    {
+        MeshId id = 0;
+        uint64_t source = 0; // p3fes_mesh_decode::sourceHash of what it was made from
+        std::shared_ptr<const MeshData> mesh;
+        DefinedMeshInfo info;
+        uint32_t bytes = 0;
+    };
+    std::unordered_map<uint32_t, MeshAhead> g_meshesAhead;
+    struct MeshWaiting
+    {
+        uint32_t atomic, geometry, frame;
+    };
+    std::vector<MeshWaiting> g_meshesWaiting;
+    AheadCounts g_aheadMeshes;
     // Lowest texel alpha of each decoded native texture, by texture name (the same name the draw states
     // carry in materialTextures). Filled where the texture is decoded, dropped when it is retired.
     // readNativeGlobalMeshState uses it to tell cut-out textures (alpha 0 texels) from solid ones.
@@ -1593,7 +1676,8 @@ namespace
         return true;
     }
 
-    bool decodeNativeSkinWeights(const uint8_t *rdram, uint32_t geometry, MeshData &mesh)
+    // The skin arrays of a geometry; mesh.skinned stays false for one without a skin. False: a skin that cannot be read.
+    bool readNativeSkin(const uint8_t *rdram, uint32_t geometry, uint32_t vertices, MeshData &mesh, uint32_t &indices, uint32_t &weights)
     {
         uint32_t extensionOffset = 0u;
         if (!readGuest(rdram, kSkinGeometryExtensionOffset, extensionOffset) || extensionOffset == 0u ||
@@ -1607,35 +1691,15 @@ namespace
             return false;
 
         int32_t boneCountSigned = 0;
-        uint32_t indices = 0u, weights = 0u;
         if (!readGuest(rdram, skin + kSkinNumBonesOffset, boneCountSigned) ||
             boneCountSigned <= 0 || static_cast<uint32_t>(boneCountSigned) > kMaxSkinBones ||
             !readGuest(rdram, skin + kSkinVertexIndicesOffset, indices) ||
             !readGuest(rdram, skin + kSkinVertexWeightsOffset, weights) ||
-            !guestPointer(indices, static_cast<uint32_t>(mesh.vertices.size()) * 4u) ||
-            !guestPointer(weights, static_cast<uint32_t>(mesh.vertices.size()) * 16u))
+            !guestPointer(indices, vertices * 4u) || !guestPointer(weights, vertices * 16u))
             return false;
 
         mesh.skinned = true;
         mesh.boneCount = static_cast<uint32_t>(boneCountSigned);
-        for (uint32_t i = 0u; i < mesh.vertices.size(); ++i)
-        {
-            Vertex &vertex = mesh.vertices[i];
-            std::memcpy(vertex.bones.data(), rdram + indices + i * 4u, 4u);
-            for (uint32_t slot = 0u; slot < 4u; ++slot)
-            {
-                uint32_t bits = 0u;
-                std::memcpy(&bits, rdram + weights + i * 16u + slot * 4u, sizeof(bits));
-                // skinPrepareWeights (0x48A4B0) stores (bone+1)<<2 in the
-                // lowest ten mantissa bits for the VU1 programs. Remove those
-                // tag bits to recover the source weight; the separate index
-                // array above remains the authoritative bone number.
-                bits &= ~0x3FFu;
-                float weight = 0.0f;
-                std::memcpy(&weight, &bits, sizeof(weight));
-                vertex.weights[slot] = std::isfinite(weight) && weight > 0.0f ? weight : 0.0f;
-            }
-        }
         return true;
     }
 
@@ -1781,12 +1845,107 @@ namespace
     // renderers read palette[bone] only through those (poseSkinVertex and the GPU skin parts skip
     // weight <= 0), and a body mesh weights 50 of its 123 bones, the others a handful, so the frame
     // modes compute only those entries and leave the rest zero. Every bone's frame is still synced.
+    struct SkinOptions
+    {
+        bool cache, optimize, verify;
+    };
+    // P3FES_SKIN_ATOMIC=0 and P3FES_SKIN_PALETTE=0 turn them off, P3FES_SKIN_PALETTE=verify checks. The live request
+    // `skin <0|1>` switches both and the triangle path for a comparison in one scene.
+    SkinOptions &skinOptions()
+    {
+        static SkinOptions options = [] {
+            const auto cache = std::getenv("P3FES_SKIN_ATOMIC");
+            const auto fast = std::getenv("P3FES_SKIN_PALETTE");
+            const auto parent = std::getenv("P3FES_STATIC_ATOMIC");
+            return SkinOptions{!cache || *cache != '0', !fast || *fast != '0',
+                               (fast && !std::strcmp(fast, "verify")) || (parent && !std::strcmp(parent, "verify"))};
+        }();
+        return options;
+    }
+    struct SkinChecks
+    {
+        uint64_t hits = 0, verified = 0, bad = 0, palettes = 0, different = 0, kept = 0, keptWrong = 0, quiet = 0, quick = 0;
+    } g_skinChecks;
+
+    // staticSolidValid, staticRelight, staticMoveUv, quietTree and KeptPose::wanted: P3FES_STATIC_RULES=0, live request `new`
+    bool g_staticRules = true;
+
+    bool g_quickPalettes = true; // P3FES_QUICK_PALETTES=0, live request `new`
+
+    // All bones of a character hang in one frame tree, and the root of the tree says whether any of them needs the guest's
+    // sync. If it does not, a part of the character only has to look at the bones it uses itself (a face has a handful, the
+    // skeleton 123, each in cache lines of its own). That the bones hang in that tree is checked at first and now and then.
+    struct QuietTree
+    {
+        uint32_t hierarchy = 0u, nodes = 0u, root = 0u, bones = 0u, left = 0u;
+    };
+    QuietTree g_quietTrees[64];
+    bool quietTree(const uint8_t *rdram, uint32_t hierarchy, uint32_t nodes, uint32_t root, uint32_t bones)
+    {
+        if (!g_staticRules)
+            return false;
+        QuietTree &tree = g_quietTrees[(hierarchy * 0x9E3779B1u) >> 26];
+        if (tree.left != 0u && tree.hierarchy == hierarchy && tree.nodes == nodes && tree.root == root && tree.bones == bones)
+        {
+            --tree.left;
+            return true;
+        }
+        tree.left = 0u;
+        if (!guestPointer(nodes, bones * 16u))
+            return false;
+        for (uint32_t i = 0u; i < bones; ++i)
+        {
+            uint32_t frame = 0u, owner = 0u;
+            if (!readGuest(rdram, nodes + i * 16u + 0xCu, frame) || frame == 0u || !guestPointer(frame, 0xA4u) || !readGuest(rdram, frame + 0xA0u, owner) || owner != root)
+                return false;
+        }
+        tree = {hierarchy, nodes, root, bones, 250u};
+        return true;
+    }
+
+    // The bones of a character as they were last prepared, and what they depend on. The atomic names a hierarchy, whose
+    // nodes (+0x10, 16 bytes each) name the bones' frames; all of them hang in one frame tree.
+    struct KeptPose
+    {
+        uint32_t atomic = 0u, geometry = 0u, hierarchy = 0u, flags = 0u, nodes = 0u, root = 0u, hierarchyWrites = 0u, treeWrites = 0u;
+        Matrix4 model{};
+        // Copying the bones only pays if the part is drawn again in the same pose. That is seen from the rest, which is always
+        // kept: then the next `wanted` poses are copied.
+        uint32_t wanted = 0u;
+        std::vector<Matrix4> palette;
+
+        bool read(const uint8_t *rdram, uint32_t atomicAddress, uint32_t geometryAddress, const Matrix4 &modelNow)
+        {
+            uint32_t offset = 0u, frame = 0u, atomicFrame = 0u;
+            if (!readGuest(rdram, kSkinAtomicExtensionOffset, offset) || !readGuest(rdram, atomicAddress + offset, hierarchy) || hierarchy == 0u ||
+                !guestPointer(hierarchy, 0x20u) || !readGuest(rdram, hierarchy, flags) || !readGuest(rdram, hierarchy + 0x10u, nodes) || nodes == 0u ||
+                !readGuest(rdram, nodes + 0xCu, frame) || frame == 0u || !readGuest(rdram, frame + 0xA0u, root) || root == 0u ||
+                !readGuest(rdram, atomicAddress + kAtomicFrameOffset, atomicFrame) || atomicFrame == 0u ||
+                frameSyncRequested(rdram, frame) || frameSyncRequested(rdram, atomicFrame))
+                return false;
+            atomic = atomicAddress;
+            geometry = geometryAddress;
+            hierarchyWrites = p3fes_pose_epoch::slot(hierarchy);
+            treeWrites = p3fes_pose_epoch::slot(root);
+            model = modelNow;
+            return true;
+        }
+        bool same(const KeptPose &other) const
+        {
+            return atomic == other.atomic && geometry == other.geometry && hierarchy == other.hierarchy && flags == other.flags && nodes == other.nodes &&
+                   root == other.root && hierarchyWrites == other.hierarchyWrites && treeWrites == other.treeWrites &&
+                   std::memcmp(model.data(), other.model.data(), sizeof(Matrix4)) == 0;
+        }
+    };
+    KeptPose g_keptPoses[64];
+
     bool prepareNativeSkinPaletteMath(uint8_t *rdram, uint32_t atomic, uint32_t skin,
                                       uint32_t boneCount, const uint32_t *usedBones,
                                       R5900Context *ctx, PS2Runtime *runtime,
                                       std::vector<p3fes_skin_palette_math::Matrix> &palette,
                                       bool &fallbackSafe, SkinPaletteFailure &failure,
-                                      uint32_t &detailA, uint32_t &detailB)
+                                      uint32_t &detailA, uint32_t &detailB,
+                                      uint32_t modelFrame, const Matrix4 *model, bool quiet = false, bool allowQuick = true)
     {
         using p3fes_skin_palette_math::Matrix;
         fallbackSafe = false;
@@ -1865,15 +2024,21 @@ namespace
             if (!readGuest(rdram, atomic + kAtomicFrameOffset, atomicFrame) || atomicFrame == 0u ||
                 !guestPointer(atomicFrame, kFrameLtmOffset + 64u))
                 return reject(SkinPaletteFailure::AtomicFrame);
+            // `quiet`: no bone needs the guest, so the palette can be made in one go. Bones no vertex has are left as they
+            // are: the renderers never look at them (see describeMesh). The verify mode compares all, so there they are zero.
+            const bool quick = quiet && allowQuick && model && g_quickPalettes && atomicFrame == modelFrame && !frameSyncRequested(rdram, atomicFrame);
             uint32_t boneFrames[kMaxSkinBones];
-            for (uint32_t i = 0u; i < boneCount; ++i)
+            for (uint32_t i = 0u; i < boneCount && !quick; ++i)
             {
+                if (quiet && !boneUsed(i))
+                    continue;
                 if (!readGuest(rdram, nodeArray + i * 16u + 0x0Cu, boneFrames[i]) || boneFrames[i] == 0u ||
                     !guestPointer(boneFrames[i], kFrameLtmOffset + 64u))
                     return reject(SkinPaletteFailure::BoneFrameArray);
                 // The frames are scattered and cold; start loading the lines the loop below reads
                 // (sync request word of every bone, LTM of the bones that are used) so the misses overlap.
-                __builtin_prefetch(rdram + boneFrames[i] + 0xA0u);
+                if (!quiet)
+                    __builtin_prefetch(rdram + boneFrames[i] + 0xA0u);
                 if (boneUsed(i))
                     __builtin_prefetch(rdram + boneFrames[i] + kFrameLtmOffset);
             }
@@ -1882,10 +2047,15 @@ namespace
             Matrix atomicBefore{};
             Matrix atomicAfter{};
             bool syncRequested = false;
-            if (!readFrameMatrixAfterSync(rdram, atomicFrame, ctx, runtime,
-                                          atomicBefore, atomicAfter, syncRequested))
-                return reject(SkinPaletteFailure::AtomicLtmSync);
-            atomicLtm = atomicAfter;
+            if (model && atomicFrame == modelFrame && !frameSyncRequested(rdram, atomicFrame))
+                atomicLtm = *model;
+            else
+            {
+                if (!readFrameMatrixAfterSync(rdram, atomicFrame, ctx, runtime,
+                                              atomicBefore, atomicAfter, syncRequested))
+                    return reject(SkinPaletteFailure::AtomicLtmSync);
+                atomicLtm = atomicAfter;
+            }
             const uint32_t atomicLtmAddress = atomicFrame + kFrameLtmOffset;
             uint32_t atomicMatrixFlags = 0u;
             if (!readGuest(rdram, atomicLtmAddress + 0x0Cu, atomicMatrixFlags))
@@ -1910,9 +2080,23 @@ namespace
                 return reject(SkinPaletteFailure::InverseMode);
             }
 
-            // Entries nothing reads stay zero (clear + resize is a memset, assign(n, value) a copy loop),
-            // the rest are computed in place.
-            palette.clear();
+            if (quick)
+            {
+                palette.resize(boneCount);
+                if (skinOptions().verify)
+                    std::fill(palette.begin(), palette.end(), Matrix{});
+                switch (p3fes_skin_palette_math::quickFramePalette(rdram, PS2_RAM_SIZE, nodeArray, 0u, inverseBindAddress, usedBones, boneCount, inverseAtomicLtm, palette.data()))
+                {
+                case p3fes_skin_palette_math::QuickPalette::Done: ++g_skinChecks.quick; return true;
+                case p3fes_skin_palette_math::QuickPalette::BadFrame: return reject(SkinPaletteFailure::BoneFrameArray);
+                default: break;
+                }
+                return prepareNativeSkinPaletteMath(rdram, atomic, skin, boneCount, usedBones, ctx, runtime, palette, fallbackSafe, failure, detailA, detailB,
+                                                    modelFrame, model, false, false);
+            }
+
+            // Recycled palette storage keeps its size. Overwrite used bones in place.
+            if (!model) palette.clear();
             palette.resize(boneCount);
             masked = usedBones != nullptr;
             bool finite = true;
@@ -1920,7 +2104,8 @@ namespace
             {
                 if (!boneUsed(i))
                 {
-                    if (frameSyncRequested(rdram, boneFrames[i]) &&
+                    if (model) palette[i] = {};
+                    if (!quiet && frameSyncRequested(rdram, boneFrames[i]) &&
                         !readBoneLtmAfterSync(rdram, boneFrames[i], ctx, runtime, nullptr))
                     {
                         palette.clear();
@@ -1930,7 +2115,9 @@ namespace
                 }
                 alignas(16) float boneLtm[16];
                 alignas(16) float inverseBindMatrix[16];
-                if (!readBoneLtmAfterSync(rdram, boneFrames[i], ctx, runtime, boneLtm))
+                if (quiet)
+                    std::memcpy(boneLtm, rdram + boneFrames[i] + kFrameLtmOffset, 64u);
+                else if (!readBoneLtmAfterSync(rdram, boneFrames[i], ctx, runtime, boneLtm))
                 {
                     palette.clear();
                     return reject(SkinPaletteFailure::BoneLtmSync);
@@ -1987,10 +2174,15 @@ namespace
             Matrix atomicBefore{};
             Matrix atomicAfter{};
             bool syncRequested = false;
-            if (!readFrameMatrixAfterSync(rdram, atomicFrame, ctx, runtime,
-                                          atomicBefore, atomicAfter, syncRequested))
-                return reject(SkinPaletteFailure::AtomicLtmSync);
-            atomicLtm = atomicAfter;
+            if (model && atomicFrame == modelFrame && !frameSyncRequested(rdram, atomicFrame))
+                atomicLtm = *model;
+            else
+            {
+                if (!readFrameMatrixAfterSync(rdram, atomicFrame, ctx, runtime,
+                                              atomicBefore, atomicAfter, syncRequested))
+                    return reject(SkinPaletteFailure::AtomicLtmSync);
+                atomicLtm = atomicAfter;
+            }
 
             uint32_t atomicLtmAddress = atomicFrame + kFrameLtmOffset;
             uint32_t atomicMatrixFlags = 0u;
@@ -2016,16 +2208,33 @@ namespace
                 return reject(SkinPaletteFailure::InverseMode);
             }
 
+            // The usual case in a fight. The bones are where the game has put them already, nothing here needs the guest.
+            if (allowQuick && model && g_quickPalettes)
+            {
+                palette.resize(boneCount);
+                if (skinOptions().verify)
+                    std::fill(palette.begin(), palette.end(), Matrix{});
+                if (p3fes_skin_palette_math::quickFramePalette(rdram, PS2_RAM_SIZE, 0u, matrixOrNodeArray, inverseBindAddress, usedBones, boneCount, inverseAtomicLtm,
+                                                               palette.data()) == p3fes_skin_palette_math::QuickPalette::Done)
+                {
+                    ++g_skinChecks.quick;
+                    return true;
+                }
+            }
+
             // matrixOrNodeArray..+boneCount*64 was range-checked above, so the reads below cannot fail.
             const uint8_t *const boneLtmBase = rdram + matrixOrNodeArray;
-            palette.clear();
+            if (!model) palette.clear();
             palette.resize(boneCount);
             masked = usedBones != nullptr;
             bool finite = true;
             for (uint32_t i = 0u; i < boneCount; ++i)
             {
                 if (!boneUsed(i))
+                {
+                    if (model) palette[i] = {};
                     continue;
+                }
                 alignas(16) float boneLtm[16];
                 alignas(16) float inverseBindMatrix[16];
                 std::memcpy(boneLtm, boneLtmBase + i * 64u, 64u);
@@ -2124,8 +2333,8 @@ namespace
     }
 
     bool prepareNativeSkinPalette(uint8_t *rdram, uint32_t atomic, uint32_t geometry,
-                                  R5900Context *ctx, PS2Runtime *runtime, MeshDrawState &state,
-                                  const DefinedMeshInfo *definedMesh)
+                                  R5900Context *ctx, PS2Runtime *runtime, std::vector<Matrix4> &palette,
+                                  const DefinedMeshInfo *definedMesh, uint32_t modelFrame, const Matrix4 &model)
     {
         if (!ctx || !runtime)
             return false;
@@ -2141,7 +2350,30 @@ namespace
             static_cast<uint32_t>(boneCountSigned) > kMaxSkinBones)
             return false;
         const uint32_t boneCount = static_cast<uint32_t>(boneCountSigned);
-        std::vector<p3fes_skin_palette_math::Matrix> &palette = state.skinPalette;
+        // A character is drawn more than once a frame (shadow, picture). While nobody wrote its bones, they stay the same.
+        KeptPose *kept = nullptr;
+        KeptPose now;
+        bool quiet = false;
+        if (skinOptions().optimize && !g_rwSkinPaletteCompare && now.read(rdram, atomic, geometry, model))
+        {
+            quiet = quietTree(rdram, now.hierarchy, now.nodes, now.root, boneCount);
+            g_skinChecks.quiet += quiet;
+            kept = &g_keptPoses[(atomic * 0x9E3779B1u) >> 26];
+            const bool same = kept->same(now);
+            if (same)
+                kept->wanted = 60u;
+            if (same && kept->palette.size() == boneCount)
+            {
+                if (!skinOptions().verify)
+                {
+                    ++g_skinChecks.kept;
+                    palette.assign(kept->palette.begin(), kept->palette.end());
+                    return true;
+                }
+            }
+            else
+                kept->palette.clear();
+        }
         bool prepared = false;
         bool fallbackSafe = false;
         SkinPaletteFailure failure = SkinPaletteFailure::None;
@@ -2152,9 +2384,32 @@ namespace
             const uint32_t *usedBones = definedMesh && definedMesh->skinned &&
                                         definedMesh->boneCount == boneCount && !g_rwSkinPaletteCompare
                 ? definedMesh->usedBones : nullptr;
+            const auto &options = skinOptions();
             prepared = prepareNativeSkinPaletteMath(rdram, atomic, skin, boneCount, usedBones,
                                                     ctx, runtime, palette, fallbackSafe,
-                                                    failure, failureDetailA, failureDetailB);
+                                                    failure, failureDetailA, failureDetailB, modelFrame,
+                                                    options.optimize ? &model : nullptr, quiet);
+            if (options.optimize && options.verify)
+            {
+                std::vector<Matrix4> reference;
+                bool safe;
+                SkinPaletteFailure reason;
+                uint32_t a, b;
+                const bool ok = prepareNativeSkinPaletteMath(rdram, atomic, skin, boneCount, usedBones,
+                    ctx, runtime, reference, safe, reason, a, b, 0, nullptr);
+                ++g_skinChecks.palettes;
+                if (ok != prepared || reference.size() != palette.size() ||
+                    (!reference.empty() && std::memcmp(reference.data(), palette.data(), reference.size()*sizeof(Matrix4))))
+                {
+                    ++g_skinChecks.different;
+                    palette.swap(reference);
+                    prepared = ok;
+                    fallbackSafe = safe;
+                    failure = reason;
+                    failureDetailA = a;
+                    failureDetailB = b;
+                }
+            }
             if (!prepared)
                 logSkinPaletteFailure(failure, atomic, geometry, skin, boneCount,
                                       failureDetailA, failureDetailB);
@@ -2179,10 +2434,38 @@ namespace
             ++g_rwSkinPaletteRejectedCount;
             return false;
         }
+        if (kept)
+        {
+            if (!kept->palette.empty()) // verify mode
+            {
+                ++g_skinChecks.kept;
+                g_skinChecks.keptWrong += kept->palette.size() != palette.size() ||
+                                          std::memcmp(kept->palette.data(), palette.data(), palette.size() * sizeof(Matrix4)) != 0;
+            }
+            if (quiet || now.read(rdram, atomic, geometry, model)) // preparing may have written bones
+            {
+                now.wanted = kept->wanted;
+                if (now.wanted != 0u || !g_staticRules || skinOptions().verify)
+                {
+                    kept->palette.assign(palette.begin(), palette.end());
+                    now.wanted -= now.wanted != 0u;
+                }
+                else
+                    kept->palette.clear();
+                now.palette.swap(kept->palette);
+                *kept = std::move(now);
+            }
+            else
+            {
+                kept->atomic = 0u;
+                kept->palette.clear();
+            }
+        }
         return true;
     }
 
-    bool decodeNativeMesh(const uint8_t *rdram, const AtomicSummary &summary, MeshData &mesh, MeshId &meshId)
+    // Where the mesh of an atomic lies. materialArray: 0 without a material list.
+    bool nativeMeshInput(const uint8_t *rdram, const AtomicSummary &summary, MeshData &mesh, MeshId &meshId, p3fes_mesh_decode::Input &in, uint32_t &materialArray)
     {
         if (summary.vertices == 0u || summary.triangles == 0u || summary.morphTargets == 0u)
             return false;
@@ -2204,73 +2487,57 @@ namespace
             !guestPointer(positions, summary.vertices * 12u))
             return false;
 
-        meshId = (static_cast<MeshId>(summary.geometry) << 16u) | morphIndex;
-        mesh.vertices.resize(summary.vertices);
-        const bool hasNormals = normals != 0u && guestPointer(normals, summary.vertices * 12u);
-        const bool hasPrelight = (summary.geometryFlags & kGeometryPrelitFlag) != 0u && summary.prelitData != 0u &&
-                                 guestPointer(summary.prelitData, summary.vertices * 4u);
-        const bool hasUv = summary.uv0Data != 0u && guestPointer(summary.uv0Data, summary.vertices * 8u);
-        mesh.hasNormals = hasNormals;
+        meshId = geometryMeshId(summary.geometry, morphIndex);
+        in.ram = rdram;
+        in.vertices = summary.vertices;
+        in.triangles = summary.triangles;
+        in.triangleData = summary.triangleData;
+        in.positions = positions;
+        in.normals = normals;
+        in.prelit = summary.prelitData;
+        in.uv0 = summary.uv0Data;
+        in.hasNormals = normals != 0u && guestPointer(normals, summary.vertices * 12u);
+        in.hasPrelit = (summary.geometryFlags & kGeometryPrelitFlag) != 0u && summary.prelitData != 0u &&
+                       guestPointer(summary.prelitData, summary.vertices * 4u);
+        in.hasUv0 = summary.uv0Data != 0u && guestPointer(summary.uv0Data, summary.vertices * 8u);
+        const bool hasPrelight = in.hasPrelit;
+        mesh.hasNormals = in.hasNormals;
         mesh.hasPrelight = hasPrelight;
         mesh.lighting = (summary.geometryFlags & kGeometryLightingFlag) != 0u;
-        for (uint32_t i = 0; i < summary.vertices; ++i)
-        {
-            Vertex &v = mesh.vertices[i];
-            if (!readVec3(rdram, positions + i * 12u, v.position))
-                return false;
-            if (hasNormals)
-                readVec3(rdram, normals + i * 12u, v.normal);
-            if (hasUv)
-            {
-                readGuest(rdram, summary.uv0Data + i * 8u + 0u, v.texCoord[0]);
-                readGuest(rdram, summary.uv0Data + i * 8u + 4u, v.texCoord[1]);
-            }
-            if (hasPrelight)
-                std::memcpy(v.color.data(), rdram + summary.prelitData + i * 4u, 4u);
-        }
-        if (!decodeNativeSkinWeights(rdram, summary.geometry, mesh))
+        if (!readNativeSkin(rdram, summary.geometry, summary.vertices, mesh, in.bones, in.weights))
             return false;
+        in.skinned = mesh.skinned;
         // The second texture coordinate set belongs to the MatFX dual pass (RenderWare textures the
         // second pass with set 1 when the geometry has one). Vertex has no field for it and static
         // meshes never use `weights`, so it travels there: (u1, v1, 1, 0). The weights[2] == 1 marker
         // is what the renderers test; skinned meshes keep their real weights and use set 0.
         if (!mesh.skinned && (summary.geometryFlags & kGeometryTextured2Flag) != 0u)
-        {
-            uint32_t uv1Data = 0u;
-            if (readGuest(rdram, summary.geometry + kGeometryUv1Offset, uv1Data) && uv1Data &&
-                guestPointer(uv1Data, summary.vertices * 8u))
-                for (uint32_t i = 0; i < summary.vertices; ++i)
-                {
-                    Vertex &v = mesh.vertices[i];
-                    readGuest(rdram, uv1Data + i * 8u + 0u, v.weights[0]);
-                    readGuest(rdram, uv1Data + i * 8u + 4u, v.weights[1]);
-                    v.weights[2] = 1.0f;
-                    v.weights[3] = 0.0f;
-                }
-        }
-
-        uint32_t materialArray = 0u;
-        int32_t materialCountSigned = 0;
+            in.hasUv1 = readGuest(rdram, summary.geometry + kGeometryUv1Offset, in.uv1) && in.uv1 &&
+                        guestPointer(in.uv1, summary.vertices * 8u);
+        int32_t materialCount = 0;
         const bool hasMaterialList = readGuest(rdram, summary.geometry + kGeometryMatListArrayOffset, materialArray) &&
-                                     readGuest(rdram, summary.geometry + kGeometryMatListCountOffset, materialCountSigned) &&
-                                     materialCountSigned > 0 && materialCountSigned <= 4096 &&
-                                     guestPointer(materialArray, static_cast<uint32_t>(materialCountSigned) * sizeof(uint32_t));
-        const uint32_t materialCount = hasMaterialList ? static_cast<uint32_t>(materialCountSigned) : 1u;
-        std::vector<std::vector<uint32_t>> materialIndices(materialCount);
-        for (uint32_t i = 0; i < summary.triangles; ++i)
-        {
-            const uint32_t tri = summary.triangleData + i * 8u;
-            uint16_t a = 0u, b = 0u, c = 0u, material = 0u;
-            if (!readGuest(rdram, tri + 0u, a) || !readGuest(rdram, tri + 2u, b) || !readGuest(rdram, tri + 4u, c) ||
-                a >= summary.vertices || b >= summary.vertices || c >= summary.vertices)
-                return false;
-            readGuest(rdram, tri + kTriangleMaterialOffset, material);
-            const uint32_t materialIndex = material < materialCount ? material : 0u;
-            auto &indices = materialIndices[materialIndex];
-            indices.push_back(a);
-            indices.push_back(b);
-            indices.push_back(c);
-        }
+                                     readGuest(rdram, summary.geometry + kGeometryMatListCountOffset, materialCount) &&
+                                     materialCount > 0 && materialCount <= 4096 &&
+                                     guestPointer(materialArray, static_cast<uint32_t>(materialCount) * sizeof(uint32_t));
+        in.materials = hasMaterialList ? static_cast<uint32_t>(materialCount) : 1u;
+        if (!hasMaterialList)
+            materialArray = 0u;
+        return guestPointer(summary.triangleData, summary.triangles * 8u);
+    }
+
+    bool decodeNativeMesh(const uint8_t *rdram, const AtomicSummary &summary, MeshData &mesh, MeshId &meshId, uint64_t *source = nullptr)
+    {
+        p3fes_mesh_decode::Input in;
+        uint32_t materialArray = 0u;
+        if (!nativeMeshInput(rdram, summary, mesh, meshId, in, materialArray))
+            return false;
+        if (source)
+            *source = p3fes_mesh_decode::sourceHash(in);
+        p3fes_mesh_decode::decodeVertices(in, mesh.vertices);
+        if (!p3fes_mesh_decode::decodeTriangles(in, mesh.indices, mesh.submeshes))
+            return false;
+        const uint32_t materialCount = in.materials;
+        const bool hasMaterialList = materialArray != 0u;
 
         // P3FES_MESH_TRI_DIAG=<hex mesh id>: triangle counts and local bounds per material of that atomic mesh.
         {
@@ -2280,6 +2547,9 @@ namespace
             }();
             if (diagId && diagId == meshId)
             {
+                std::vector<std::vector<uint32_t>> materialIndices(materialCount);
+                for (const Submesh &part : mesh.submeshes)
+                    materialIndices[part.materialIndex].assign(mesh.indices.begin() + part.firstIndex, mesh.indices.begin() + part.firstIndex + part.indexCount);
                 std::fprintf(stderr, "[p3fes-tri] mesh %llX vertices=%u triangles=%u materials=%u geomFlags=%08X\n",
                              static_cast<unsigned long long>(meshId), summary.vertices, summary.triangles,
                              materialCount, summary.geometryFlags);
@@ -2353,7 +2623,7 @@ namespace
                     std::fprintf(stderr, "[p3fes-tri]   mat %u tris=%zu color=%u,%u,%u,%u amb=%.2f diff=%.2f prelit=%s(%.0f,%.0f,%.0f) meanN=(%.2f,%.2f,%.2f) bounds=(%.0f,%.0f,%.0f)-(%.0f,%.0f,%.0f)\n",
                                  m, materialIndices[m].size() / 3u, col[0], col[1], col[2], col[3],
                                  static_cast<double>(surface.ambient), static_cast<double>(surface.diffuse),
-                                 hasPrelight ? "y" : "n", pre[0] / n, pre[1] / n, pre[2] / n,
+                                 mesh.hasPrelight ? "y" : "n", pre[0] / n, pre[1] / n, pre[2] / n,
                                  nrm[0] / n, nrm[1] / n, nrm[2] / n,
                                  lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]);
                 }
@@ -2363,13 +2633,6 @@ namespace
         mesh.materials.resize(materialCount);
         for (uint32_t materialIndex = 0u; materialIndex < materialCount; ++materialIndex)
         {
-            const auto &indices = materialIndices[materialIndex];
-            if (!indices.empty())
-            {
-                const uint32_t firstIndex = static_cast<uint32_t>(mesh.indices.size());
-                mesh.indices.insert(mesh.indices.end(), indices.begin(), indices.end());
-                mesh.submeshes.push_back(Submesh{firstIndex, static_cast<uint32_t>(indices.size()), materialIndex});
-            }
             if (!hasMaterialList)
                 continue;
 
@@ -2666,6 +2929,7 @@ namespace
 
     bool ensureNativeFrame(uint8_t *rdram)
     {
+        p3fes_native_present::setGuestMemory(rdram);
         applyWidescreen(rdram);
         if (p3fes_native_camera::inTextureCamera())
         {
@@ -2827,23 +3091,23 @@ namespace
     //            geometry+0x10 triangles, +0x14 vertices, +0x18 morph targets, +0x2C triangle data, +0x5C morph array and
     //            morph[0]+0x14 vertex data (what inspectAtomic validates)                                   [prefix list]
     //  mesh      the geometry address and morph make the mesh id (defined once, as before); a mesh the game rewrites in
-    //            place (contentHash != 0), a dynamic one and a skinned one are never cached
+    //            place (contentHash != 0), a dynamic one is never cached; skin poses are rebuilt per draw
     //  matrix    frame+0xA0 update node and its dirty bit (a dirty frame needs the guest sync: full path), and the 12
     //            LTM lanes the model matrix is made of. These are NOT part of the retained state: the entry keeps the
     //            lanes it saw and, when they changed, rebuilds the model from the current ones (moving objects hit).
     //  materials geometry+0x20/0x24 (array, count), per material: the pointer, colour, texture; per texture: the
     //            filter/address word, the raster pointer and its type byte; the MatFX plugin offset, extension pointer
     //            and effect word (materials with a MatFX effect 2..6 are not cached). Colours of atomics with at most
-    //            8 materials are compared apart: a changed colour (the pulsing light glows) does not invalidate, the
+    //            32 materials are compared apart: a changed colour (the pulsing light glows) does not invalidate, the
     //            current colours travel with the draw (colour override). The names the rasters resolve to change only
     //            when p3fes_native_rasters::epoch() does (then each raster's generation and revision are compared)
     //  gsstate   the RenderWare/GS words readNativeGlobalMeshState used, each reduced to the bits it reads and the blend
-    //            and fog words only when their enable flag makes it read them (StaticGlobalKey); g_minAlphaVersion
-    //            (the texture alpha classes behind the solid-texture alpha-test rule)
+    //            and fog words only when their enable flag makes it read them (StaticGlobalKey); and whether the
+    //            record's own textures are solid, the rule for the alpha test (asked again when g_minAlphaVersion moves)
     //  lighting  geometry+8 lighting flag, and when set every word readNativeLighting read (DepRecorder): the world
     //            pointer, the global light list (links, type and flags, colour, frame, direction row), the atomic's
     //            sector ties and each sector's light ties and lights (radius, cone, frame, rows, colour)
-    //  skin      the skin plugin offset and geometry+offset (zero: not skinned)
+    //  skin      the skin plugin offset and geometry+offset (a nonzero skin needs a fresh palette)
     //  pass      the render-target raster being recorded, and which draw of this atomic in the frame it is: entries are
     //            keyed by (atomic, n-th draw, pass), because the game draws some atomics several times per frame
     // Not part of a record, so not compared: the camera (captureNativeDrawCamera runs for every draw as before),
@@ -2863,7 +3127,7 @@ namespace
         return mode;
     }
     constexpr uint32_t kStaticSets = 512u, kStaticWays = 4u;
-    constexpr uint32_t kStaticMaxDeps = 600u, kStaticMaxColors = 8u;
+    constexpr uint32_t kStaticMaxDeps = 600u, kStaticMaxColors = 32u; // as many as SharedMeshDraw::colorOverride holds
     constexpr uint8_t kStaticFree = 0u, kStaticSeen = 1u, kStaticRecorded = 2u, kStaticVolatile = 3u;
     constexpr uint32_t kStaticMaxFails = 4u;
     constexpr uint64_t kStaticVolatileFrames = 90u, kStaticNeverFrames = 900u;
@@ -2877,6 +3141,13 @@ namespace
         uint32_t raster;
         p3fes_native_rasters::Version version;
     };
+    // A texture that moves over a material (MatFX effect 5): the words readUvMatrix reads
+    struct StaticUvRef
+    {
+        uint32_t material, matrix;
+        uint32_t words[6];
+        static constexpr uint32_t kAt[6] = {0u, 4u, 16u, 20u, 48u, 52u};
+    };
     struct StaticAtomicEntry
     {
         uint32_t keyAO = 0u;   // atomic | min(ordinal, 15) << 28: the key compared first (an atomic address is below 2^25)
@@ -2889,14 +3160,21 @@ namespace
         Matrix4 model{};
         // The model matrix is not part of the retained state: a frame whose LTM changed (an object that moves while
         // its materials, lights and GS state stay put) refreshes `model` from the 12 LTM lanes and reuses the state.
+        uint32_t skinGeometry = 0u;
         uint32_t frame = 0u, updateNode = 0u;
         bool updateNodeValid = false;
+        bool solid = false; // drawTexturesAreSolid of the record, at key.w[14]
+        bool lit = false;   // the geometry is lit: the end of `rest` is what its light was made from
+        std::shared_ptr<const p3fes_native_present::DrawLight> light; // light and fog now, null: the record's own
+        std::vector<StaticUvRef> uvs;
+        uint32_t materials = 0u;
+        std::shared_ptr<const p3fes_native_present::DrawUv> uv; // null: the record's own
         uint32_t ltm[12] = {};
         // Material colours: the draw's colour words are compared apart from the dependency list. A draw whose colours
         // changed (the pulsing light glows) is not a miss: the retained state is submitted with the current colours
         // attached (drawMeshShared's colour override), as long as the atomic has at most kStaticMaxColors materials.
         std::vector<uint32_t> colorAddr; // per material: address of its colour word, 0 for the default white
-        uint32_t colorBase[8] = {};      // the colour words the retained state holds
+        uint32_t colorBase[kStaticMaxColors] = {};      // the colour words the retained state holds
         std::shared_ptr<const MeshDrawState> record;
         StaticGlobalKey key{};
         uint64_t rasterEpoch = 0u;
@@ -2906,7 +3184,7 @@ namespace
     };
     struct StaticStats
     {
-        uint64_t hits = 0u, fullFirst = 0u, fullFailed = 0u, fullVolatile = 0u, recorded = 0u, uncacheable = 0u, rasterRechecks = 0u;
+        uint64_t hits = 0u, fullFirst = 0u, fullFailed = 0u, fullVolatile = 0u, recorded = 0u, uncacheable = 0u, rasterRechecks = 0u, relit = 0u;
         uint64_t verified = 0u, verifyBad = 0u, depWords = 0u, recordWords = 0u;
         uint32_t entries = 0u;
         uint32_t whyMiss[8] = {};
@@ -2921,6 +3199,7 @@ namespace
         MeshId mesh = 0u;
     };
     std::unordered_map<uint32_t, StaticMissInfo> g_staticMiss;
+    struct { uint64_t count; uint32_t atomic, oldValue, newValue; } g_staticKeyMiss[16]; // the same for the words of the key
     std::vector<StaticAtomicEntry *> g_staticTable; // kStaticSets x kStaticWays slots, entries allocated on demand
     uint64_t g_staticClock = 0u;
     bool g_staticAltOff = false; // P3FES_STATIC_ALTERNATE: the cache is switched off for this phase of the run
@@ -3013,9 +3292,8 @@ namespace
         std::memcpy(&w, rdram + addr, 4u);
         return w;
     }
-    inline bool staticDepsMatch(const uint8_t *rdram, const DepRecorder &d)
+    inline bool staticWordsMatch(const uint8_t *rdram, const StaticDep *f, const StaticDep *fe, const StaticMDep *m, const StaticMDep *me)
     {
-        const StaticDep *f = d.full.data(), *fe = f + d.full.size();
         for (; f + 4 <= fe; f += 4)
         {
             // four words per branch: the mismatch is the rare case
@@ -3027,11 +3305,14 @@ namespace
         for (; f != fe; ++f)
             if (staticLoad(rdram, f->addr) != f->value)
                 return false;
-        const StaticMDep *m = d.masked.data(), *me = m + d.masked.size();
         for (; m != me; ++m)
             if ((staticLoad(rdram, m->addr) & m->mask) != m->value)
                 return false;
         return true;
+    }
+    inline bool staticDepsMatch(const uint8_t *rdram, const DepRecorder &d)
+    {
+        return staticWordsMatch(rdram, d.full.data(), d.full.data() + d.full.size(), d.masked.data(), d.masked.data() + d.masked.size());
     }
 
     // The host/RenderWare-global inputs of readNativeGlobalMeshState, reduced to the bits it uses and (for blend and
@@ -3081,23 +3362,26 @@ namespace
     }
     // staticReadGlobalKey + staticKeyEqual without the intermediate key: the same fields, compared as they are loaded
     // (the blend and fog words are zero in a key whose flags do not enable them, so they are only read when enabled).
-    inline bool staticKeyMatches(const uint8_t *rdram, const StaticGlobalKey &k)
+    // `fogSame`: the values of the fog, which a draw can carry itself.
+    inline bool staticKeyMatches(const uint8_t *rdram, const StaticGlobalKey &k, bool &fogSame)
     {
+        fogSame = true;
         const uint32_t flags = staticLoad(rdram, kRwRenderFlags) & static_cast<uint32_t>(kGsPrimAlphaBlendEnable | kGsPrimGouraud | kGsPrimFogEnable);
         uint32_t diff = (flags ^ k.w[5]) | ((staticLoad(rdram, kRwZbuf1 + 4u) & 1u) ^ k.w[0]) | ((staticLoad(rdram, kRwTest1) & 0x63FFFu) ^ k.w[1]) |
                         (staticLoad(rdram, kRwCullMode) ^ k.w[2]) | ((staticLoad(rdram, kRwClamp1) & 0xFu) ^ k.w[3]) |
-                        ((staticLoad(rdram, kRwTex1) & 0x20u) ^ k.w[4]) | (g_minAlphaVersion ^ k.w[14]);
+                        ((staticLoad(rdram, kRwTex1) & 0x20u) ^ k.w[4]); // k.w[14]: see staticSolidValid
         if (flags & kGsPrimAlphaBlendEnable)
             diff |= (staticLoad(rdram, kRwSrcBlend) ^ k.w[6]) | (staticLoad(rdram, kRwDstBlend) ^ k.w[7]) |
                     ((staticLoad(rdram, kRwAlpha1) & 0xFFu) ^ k.w[8]) | ((staticLoad(rdram, kRwAlpha1 + 4u) & 0xFFu) ^ k.w[9]);
         if (flags & kGsPrimFogEnable)
         {
             const uint32_t camera = staticLoad(rdram, kRwCurrentCamera);
-            diff |= ((staticLoad(rdram, kRwFogCol) & 0xFFFFFFu) ^ k.w[10]) | (camera ^ k.w[11]);
+            uint32_t fog = ((staticLoad(rdram, kRwFogCol) & 0xFFFFFFu) ^ k.w[10]) | (camera ^ k.w[11]);
             if (camera <= PS2_RAM_SIZE - (kCameraFogPlaneOffset + 4u))
-                diff |= (staticLoad(rdram, camera + kCameraFogPlaneOffset) ^ k.w[12]) | (staticLoad(rdram, camera + kCameraFarPlaneOffset) ^ k.w[13]);
+                fog |= (staticLoad(rdram, camera + kCameraFogPlaneOffset) ^ k.w[12]) | (staticLoad(rdram, camera + kCameraFarPlaneOffset) ^ k.w[13]);
             else
-                diff |= k.w[12] | k.w[13];
+                fog |= k.w[12] | k.w[13];
+            fogSame = fog == 0u;
         }
         return diff == 0u;
     }
@@ -3115,6 +3399,18 @@ namespace
                 return false;
         }
         e.rasterEpoch = epoch;
+        return true;
+    }
+
+    // g_minAlphaVersion counts every texture that is decoded or retired: a new letter, a number, the pictures of a skill. A
+    // record only depends on the answer for its own textures, so that is asked again when the count has moved.
+    inline bool staticSolidValid(StaticAtomicEntry &e)
+    {
+        if (e.key.w[14] == g_minAlphaVersion)
+            return true;
+        if (!g_staticRules || !e.record || drawTexturesAreSolid(*e.record) != e.solid)
+            return false;
+        e.key.w[14] = g_minAlphaVersion;
         return true;
     }
 
@@ -3174,12 +3470,113 @@ namespace
     // The rest of the test; why: 1 global key, 2 rasters, 3 dependency list, 5 matrix (dirty frame). `colors`
     // receives the current colour word of each material and `colorsChanged` says whether any differs from the retained
     // state's (then the draw carries them as an override).
+    inline bool staticSameLight(const MeshDrawState::DirectionalLight &a, const MeshDrawState::DirectionalLight &b)
+    {
+        return std::memcmp(a.direction.data(), b.direction.data(), 12u) == 0 && std::memcmp(a.color.data(), b.color.data(), 12u) == 0;
+    }
+    inline bool staticSameLight(const MeshDrawState::LocalLight &a, const MeshDrawState::LocalLight &b)
+    {
+        return a.type == b.type && std::memcmp(a.position.data(), b.position.data(), 12u) == 0 && std::memcmp(a.direction.data(), b.direction.data(), 12u) == 0 &&
+            std::memcmp(a.color.data(), b.color.data(), 12u) == 0 && std::memcmp(&a.radius, &b.radius, 4u) == 0 && std::memcmp(&a.minusCosAngle, &b.minusCosAngle, 4u) == 0;
+    }
+
+    // The light or the fog of a record has changed and nothing else: they are read again like the full path does, and the draws
+    // carry them until the record is made anew. Then the entry stands for the words as they are now.
+    bool staticRelight(const uint8_t *rdram, StaticAtomicEntry &e)
+    {
+        if (!g_staticRules || !e.record)
+            return false;
+        static MeshDrawState now; // game thread, keeps the storage of its vectors
+        static DepRecorder rec;
+        now.lightingEnabled = false;
+        now.ambientLight = e.record->ambientLight;
+        now.directionalLights.clear();
+        now.localLights.clear();
+        now.fog = {};
+        rec.clear();
+        if (e.lit)
+        {
+            readNativeLighting(rdram, false, e.atomic, now, &rec);
+            if (rec.invalid || e.fullEnd[1] + e.maskedEnd[1] + rec.full.size() + rec.masked.size() > kStaticMaxDeps)
+                return false;
+        }
+        uint64_t flags = 0u;
+        readGuest(rdram, kRwRenderFlags, flags);
+        readNativeFogState(rdram, flags, now.fog);
+        // Most parts of a scene see the same light: one object for all that do. None if the record's own is right again.
+        static std::shared_ptr<const p3fes_native_present::DrawLight> last;
+        const auto sameLights = [](const auto &a, const auto &b) {
+            return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](const auto &x, const auto &y) { return staticSameLight(x, y); });
+        };
+        const auto isNow = [&](const auto &o) {
+            return o.lightingEnabled == now.lightingEnabled && std::memcmp(o.ambientLight.data(), now.ambientLight.data(), 12u) == 0 &&
+                o.fog.enabled == now.fog.enabled && std::memcmp(&o.fog.start, &now.fog.start, 4u) == 0 && std::memcmp(&o.fog.end, &now.fog.end, 4u) == 0 &&
+                o.fog.color == now.fog.color && sameLights(o.directionalLights, now.directionalLights) && sameLights(o.localLights, now.localLights);
+        };
+        const bool own = isNow(*e.record);
+        if (!own && (!last || !isNow(*last)))
+        {
+            auto made = std::make_shared<p3fes_native_present::DrawLight>();
+            made->lightingEnabled = now.lightingEnabled;
+            made->ambientLight = now.ambientLight;
+            made->directionalLights = now.directionalLights;
+            made->localLights = now.localLights;
+            made->fog = now.fog;
+            last = std::move(made);
+        }
+        e.light = own ? nullptr : last;
+        e.rest.full.resize(e.fullEnd[1]);
+        e.rest.masked.resize(e.maskedEnd[1]);
+        e.rest.full.insert(e.rest.full.end(), rec.full.begin(), rec.full.end());
+        e.rest.masked.insert(e.rest.masked.end(), rec.masked.begin(), rec.masked.end());
+        const uint32_t version = e.key.w[14];
+        staticReadGlobalKey(rdram, e.key);
+        e.key.w[14] = version;
+        ++g_static.relit;
+        return true;
+    }
+
+    // The textures that move over a part, where they are now. The way to their matrices is in the dependency list.
+    inline void staticMoveUv(const uint8_t *rdram, StaticAtomicEntry &e)
+    {
+        uint32_t diff = 0u;
+        for (StaticUvRef &ref : e.uvs)
+            for (uint32_t i = 0u; i < 6u; ++i)
+            {
+                const uint32_t now = staticLoad(rdram, ref.matrix + StaticUvRef::kAt[i]);
+                diff |= now ^ ref.words[i];
+                ref.words[i] = now;
+            }
+        if (diff == 0u)
+            return;
+        auto moved = std::make_shared<p3fes_native_present::DrawUv>();
+        for (const StaticUvRef &ref : e.uvs)
+        {
+            MeshDrawState::UvTransform uv;
+            if (!readUvMatrix(rdram, ref.matrix, uv))
+                continue;
+            moved->resize(e.materials);
+            (*moved)[ref.material] = uv;
+        }
+        e.uv = std::move(moved);
+    }
+
     inline bool staticRestValid(const uint8_t *rdram, StaticAtomicEntry &e, uint32_t &why, uint32_t *colors, bool &colorsChanged)
     {
         colorsChanged = false;
-        if (!staticKeyMatches(rdram, e.key))
+        bool fogSame = true;
+        if (!staticKeyMatches(rdram, e.key, fogSame))
         {
             why = 1u;
+            static const bool diag = [] { const char *v = std::getenv("P3FES_STATIC_DIAG"); return v && *v == '1'; }();
+            if (diag)
+            {
+                StaticGlobalKey now;
+                staticReadGlobalKey(rdram, now);
+                for (int i = 0; i < 16; ++i)
+                    if (now.w[i] != e.key.w[i] && i != 14)
+                        g_staticKeyMiss[i] = {g_staticKeyMiss[i].count + 1u, e.keyAO, e.key.w[i], now.w[i]};
+            }
             return false;
         }
         if (!staticRastersValid(e))
@@ -3187,7 +3584,18 @@ namespace
             why = 2u;
             return false;
         }
-        if (!staticDepsMatch(rdram, e.rest))
+        if (!staticSolidValid(e))
+        {
+            why = 1u;
+            ++g_staticKeyMiss[14].count;
+            return false;
+        }
+        const StaticDep *full = e.rest.full.data();
+        const StaticMDep *masked = e.rest.masked.data();
+        const bool same = staticWordsMatch(rdram, full, full + e.fullEnd[1], masked, masked + e.maskedEnd[1]);
+        const bool lightSame = same && fogSame &&
+            staticWordsMatch(rdram, full + e.fullEnd[1], full + e.rest.full.size(), masked + e.maskedEnd[1], masked + e.rest.masked.size());
+        if (!same || (!lightSame && !staticRelight(rdram, e)))
         {
             why = 3u;
             static const bool diag = [] { const char *v = std::getenv("P3FES_STATIC_DIAG"); return v && *v == '1'; }();
@@ -3237,6 +3645,17 @@ namespace
             why = 5u;
             return false;
         }
+        if (!e.uvs.empty())
+        {
+            if (!g_staticRules)
+            {
+                why = 3u;
+                return false;
+            }
+            static const bool fault = [] { const char *v = std::getenv("P3FES_STATIC_FAULT"); return v && !std::strcmp(v, "uv"); }(); // self-check of the verify mode
+            if (!fault)
+                staticMoveUv(rdram, e);
+        }
         const uint32_t n = static_cast<uint32_t>(e.colorAddr.size());
         if (n != 0u)
         {
@@ -3255,7 +3674,7 @@ namespace
     // Builds the dependency lists and keeps a copy of the record. `lightRec` holds what readNativeLighting read (when
     // the geometry is lit). False: this atomic cannot be cached (the reason is in `why`).
     bool staticBuildRecord(uint8_t *rdram, StaticAtomicEntry &e, const AtomicSummary &summary, MeshId meshId,
-                           const Matrix4 &model, const MeshDrawState &state, const DepRecorder &lightRec, const char *&why)
+                           const Matrix4 &model, MeshDrawState &state, const DepRecorder &lightRec, const char *&why)
     {
         why = nullptr;
         if (lightRec.invalid)
@@ -3269,6 +3688,8 @@ namespace
         r.clear();
         e.rasters.clear();
         e.colorAddr.clear();
+        e.uvs.clear();
+        e.uv.reset();
         const uint32_t atomic = summary.atomic, geometry = summary.geometry;
 
         // inspect prefix
@@ -3327,7 +3748,7 @@ namespace
             {
                 uint32_t skin = 0u;
                 readGuest(rdram, geometry + extensionOffset, skin);
-                if (skin != 0u)
+                if (skin != 0u && (!skinOptions().cache || state.skinPalette.empty()))
                 {
                     why = "skinned";
                     return false;
@@ -3415,9 +3836,37 @@ namespace
                             r.word(rdram, extension + kMatFxEffectOffset);
                             uint32_t effect = 0u;
                             readGuest(rdram, extension + kMatFxEffectOffset, effect);
-                            if (effect >= kMatFxEnv && effect <= kMatFxDualUvTransform)
+                            // A plain second texture is not drawn (readMaterialDualPass): the same as no effect
+                            static const bool plainDual = [] { const char *v = std::getenv("P3FES_DUAL_PLAIN"); return v && *v == '1'; }();
+                            if (effect == kMatFxUvTransform && g_staticRules)
                             {
-                                why = "matfx";
+                                // what findMatFxSlot and readMaterialUvTransform read
+                                r.word(rdram, extension + kMatFxSlotTypeOffset);
+                                r.word(rdram, extension + kMatFxSlotSize + kMatFxSlotTypeOffset);
+                                if (const uint32_t slot = findMatFxSlot(rdram, extension, kMatFxSlotUv))
+                                {
+                                    uint32_t matrix = 0u;
+                                    r.word(rdram, slot);
+                                    readGuest(rdram, slot, matrix);
+                                    if (matrix % 4u != 0u)
+                                    {
+                                        why = "uv-matrix";
+                                        return false;
+                                    }
+                                    if (matrix && guestPointer(matrix, 56u))
+                                    {
+                                        StaticUvRef ref{static_cast<uint32_t>(i), matrix, {}};
+                                        for (uint32_t k = 0u; k < 6u; ++k)
+                                            ref.words[k] = staticLoad(rdram, matrix + StaticUvRef::kAt[k]);
+                                        e.uvs.push_back(ref);
+                                        e.materials = static_cast<uint32_t>(materialCount);
+                                    }
+                                }
+                            }
+                            else if (effect >= kMatFxEnv && effect <= kMatFxDualUvTransform && (effect != kMatFxDual || plainDual))
+                            {
+                                static const char *const names[5] = {"matfx 2", "matfx 3", "matfx 4", "matfx 5", "matfx 6"};
+                                why = names[(effect - kMatFxEnv) % 5u];
                                 return false;
                             }
                         }
@@ -3429,7 +3878,7 @@ namespace
         e.fullEnd[1] = static_cast<uint32_t>(r.full.size());
         e.maskedEnd[1] = static_cast<uint32_t>(r.masked.size());
         // lighting
-        // P3FES_STATIC_FAULT=lighting|materials|colors (verify-mode self-check only): leave that part of the dependency list
+        // P3FES_STATIC_FAULT=lighting|materials|colors|uv (verify-mode self-check only): leave that part of the dependency list
         // out on purpose, to see that the verify run does find the stale records that follow.
         static const char *fault = std::getenv("P3FES_STATIC_FAULT");
         if (fault && !std::strcmp(fault, "materials"))
@@ -3455,10 +3904,18 @@ namespace
             return false;
         }
         staticReadGlobalKey(rdram, e.key);
+        e.solid = drawTexturesAreSolid(state);
+        e.lit = (summary.geometryFlags & kGeometryLightingFlag) != 0u;
+        e.light.reset();
         e.rasterEpoch = p3fes_native_rasters::epoch();
         e.meshId = meshId;
         e.model = model;
+        // The pose belongs only to this draw. Never retain a previous frame's bones.
+        e.skinGeometry = state.skinPalette.empty() ? 0u : geometry;
+        auto pose = std::move(state.skinPalette);
+        state.skinPalette.clear();
         e.record = p3fes_native_present::makeRetainedState(state);
+        state.skinPalette = std::move(pose);
         g_static.recordWords += r.full.size() + r.masked.size();
         return true;
     }
@@ -3482,9 +3939,9 @@ namespace
             "[p3fes-static]     (links, type+flags, colour, frame, direction row), the atomic's sector ties and each sector's light ties and\n"
             "[p3fes-static]     lights (radius, cone, frame, direction and position rows, colour)\n"
             "[p3fes-static]   matrix (not part of the retained state): frame+0xA0 update node and its dirty bit, the 12 LTM lanes (a moved\n"
-            "[p3fes-static]     frame rebuilds the model matrix, a dirty one goes to the full path); colours: one word per material (<= 8), sent\n"
+            "[p3fes-static]     frame rebuilds the model matrix, a dirty one goes to the full path); colours: one word per material (<= 32), sent\n"
             "[p3fes-static]     with the draw as an override when they differ from the state's\n"
-            "[p3fes-static]   never cached: skinned or content-hashed geometry, MatFX effects 2..6, camera-texture rasters, an unresolved\n"
+            "[p3fes-static]   never cached: content-hashed geometry, MatFX effects 2, 3 and 6, camera-texture rasters, an unresolved\n"
             "[p3fes-static]     texture, a dirty frame, a lighting walk that left the expected structure, draws inside the colour-mask bracket\n"
             "[p3fes-static]   keyed by atomic address, n-th draw of it in the frame, and the render-target raster being recorded\n",
             stderr);
@@ -3726,13 +4183,19 @@ namespace
         return cfg;
     }
 
+    extern std::vector<MeshId> g_retiredStatic;
+    void staticForgetRetired();
+
+    std::shared_ptr<const MeshData> takeMeshAhead(const uint8_t *rdram, const AtomicSummary &summary, MeshId meshId, DefinedMeshInfo &info);
     bool drawNativeAtomic(uint8_t *rdram, uint32_t atomic, R5900Context *ctx, PS2Runtime *runtime,
                           const MeshDrawState::BlendState *blendOverride = nullptr)
     {
+        if (__builtin_expect(!g_retiredStatic.empty(), 0))
+            staticForgetRetired();
         const AtomicHookCfg &cfg = atomicHookCfg();
         const int skipStage = cfg.skipStage;
         ++g_hookCounts.atomics;
-        const bool timed = cfg.timed;
+        const bool timed = hookTimeMode() != 0;
         HookStamp stampLast = timed ? hookNow() : HookStamp{};
         bool hitMode = false; // the stamps go to the static-cache arrays (see HookStageTimes::hitIns)
         const auto stamp = [&](int stage) {
@@ -3792,7 +4255,7 @@ namespace
             static const bool prefetch = [] { const char *v = std::getenv("P3FES_STATIC_PREFETCH"); return v && *v == '1'; }();
             if (recorded && prefetch)
                 staticPrefetch(rdram, *recorded);
-            prefixOk = recorded && staticPrefixValid(rdram, *recorded);
+            prefixOk = recorded && (!recorded->skinGeometry || skinOptions().cache) && staticPrefixValid(rdram, *recorded);
             if (recorded && !prefixOk)
             {
                 recorded->lastWhy = 4u;
@@ -3833,7 +4296,7 @@ namespace
                 // the same draw of this atomic, but in another render-target pass than the one recorded: that pass has its own
                 // entry (which still has to match)
                 entry = staticFindPass(staticKey, g_targetRaster);
-                if (entry && (entry->state != kStaticRecorded || !staticPrefixValid(rdram, *entry)))
+                if (entry && (entry->state != kStaticRecorded || (entry->skinGeometry && !skinOptions().cache) || !staticPrefixValid(rdram, *entry)))
                     entry = nullptr;
                 uint32_t why = 0u;
                 if (entry && !staticRestValid(rdram, *entry, why, staticColors, staticColorsChanged))
@@ -3847,8 +4310,29 @@ namespace
                     ++g_static.hits;
                     entry->lastUse = g_staticClock;
                     entry->fails = 0u;
-                    p3fes_native_present::drawMeshShared(entry->meshId, entry->model, entry->record, staticColorsChanged ? staticColors : nullptr,
-                                                         staticColorsChanged ? static_cast<uint32_t>(entry->colorAddr.size()) : 0u);
+                    if (entry->skinGeometry)
+                    {
+                        ++g_skinChecks.hits;
+                        // Hold the record across any guest bone sync. Model validation
+                        // has refreshed the LTM and rejected dirty frames.
+                        const auto record = entry->record;
+                        const auto id = entry->meshId;
+                        const auto currentModel = entry->model;
+                        const auto light = entry->light;
+                        const auto uv = entry->uv;
+                        const auto colors = staticColorsChanged ? static_cast<uint32_t>(entry->colorAddr.size()) : 0u;
+                        auto palette = p3fes_native_present::acquirePalette();
+                        const auto mesh = g_definedMeshes.find(id);
+                        if (!prepareNativeSkinPalette(rdram, atomic, entry->skinGeometry, ctx, runtime, palette,
+                            mesh == g_definedMeshes.end() ? nullptr : &mesh->second, entry->frame, currentModel))
+                            palette.clear();
+                        p3fes_native_present::drawMeshShared(id, currentModel, record,
+                            colors ? staticColors : nullptr, colors, &palette, light, uv);
+                    }
+                    else
+                        p3fes_native_present::drawMeshShared(entry->meshId, entry->model, entry->record, staticColorsChanged ? staticColors : nullptr,
+                                                         staticColorsChanged ? static_cast<uint32_t>(entry->colorAddr.size()) : 0u,
+                                                         nullptr, entry->light, entry->uv);
                     stamp(4);
                     if (timed)
                     {
@@ -3942,8 +4426,8 @@ namespace
         MeshId meshId = 0u;
         const int16_t morph = [&] { int16_t value = 0; readGuest(rdram, atomic + kAtomicCurrentMorphOffset, value); return value; }();
         const uint32_t morphIndex = morph >= 0 && static_cast<uint32_t>(morph) < summary.morphTargets ? static_cast<uint32_t>(morph) : 0u;
-        meshId = (static_cast<MeshId>(summary.geometry) << 16u) | morphIndex;
-        // Direct-mapped front for g_definedMeshes (nodes are stable, nothing is ever erased).
+        meshId = geometryMeshId(summary.geometry, morphIndex);
+        // Direct-mapped front for g_definedMeshes (nodes are stable; retireGeometry clears the slot of one it erases).
         DefinedMeshSlot &definedSlot = g_definedMeshCache[((meshId * 0x9E3779B97F4A7C15ull) >> 56) & 255u];
         const DefinedMeshInfo *definedMesh = definedSlot.info && definedSlot.id == meshId ? definedSlot.info : nullptr;
         if (!definedMesh)
@@ -3954,12 +4438,17 @@ namespace
         }
         if (!definedMesh)
         {
+            const uint64_t firstStart = ps2xFrameHistNowUs(), firstTextures = g_firstUse.textureUs + g_firstUse.checkUs;
+            DefinedMeshInfo info;
+            std::shared_ptr<const MeshData> ready = takeMeshAhead(rdram, summary, meshId, info);
             MeshData mesh;
             MeshId decodedId = 0u;
-            if (!decodeNativeMesh(rdram, summary, mesh, decodedId) || decodedId != meshId)
+            if (!ready && (!decodeNativeMesh(rdram, summary, mesh, decodedId) || decodedId != meshId))
             {
                 if (g_nativeErrors++ < 8u)
-                    std::fprintf(stderr, "[p3fes-native] mesh 0x%08X decode failed\n", summary.geometry);
+                    std::fprintf(stderr, "[p3fes-native] mesh 0x%08X decode failed: %u vertices, %u triangles, %u shapes, atomic %08X, flags %X\n", summary.geometry,
+                                 static_cast<unsigned>(summary.vertices), static_cast<unsigned>(summary.triangles), static_cast<unsigned>(summary.morphTargets),
+                                 static_cast<unsigned>(summary.atomic), static_cast<unsigned>(summary.geometryFlags));
                 return false;
             }
             if (diag && mesh.skinned &&
@@ -4016,11 +4505,22 @@ namespace
                     saved.firstMaterialColor[2], saved.firstMaterialColor[3], saved.submeshCount,
                     saved.firstSubmeshIndexCount);
             }
-            p3fes_native_present::defineMesh(meshId, mesh);
-            definedMesh = &g_definedMeshes.emplace(meshId, describeMesh(mesh)).first->second;
-            if (dynamicGeometryEnabled() && !mesh.skinned && summary.vertices <= kDynamicGeometryMaxVertices &&
+            if (!ready)
+            {
+                info = describeMesh(mesh);
+                ready = std::make_shared<const MeshData>(std::move(mesh));
+            }
+            const bool skinnedMesh = ready->skinned;
+            definedMesh = &g_definedMeshes.emplace(meshId, info).first->second;
+            p3fes_native_present::defineMeshShared(meshId, std::move(ready));
+            if (dynamicGeometryEnabled() && !skinnedMesh && summary.vertices <= kDynamicGeometryMaxVertices &&
                 (summary.geometryFlags & kGeometryLightingFlag) == 0u)
                 definedMesh->contentHash = geometryContentHash(rdram, summary.vertexData, summary.prelitData, summary.vertices);
+            if (firstStart != 0u)
+                g_firstUse.meshUs += ps2xFrameHistNowUs() - firstStart - (g_firstUse.textureUs + g_firstUse.checkUs - firstTextures);
+            ++g_firstUse.meshes;
+            g_firstUse.vertices += summary.vertices;
+            g_firstUse.triangles += summary.triangles;
         }
         definedSlot = {meshId, definedMesh};
         if (skipStage == 2)
@@ -4083,7 +4583,7 @@ namespace
         StaticAtomicEntry *staticEntry = nullptr;
         bool staticRecord = false;
         static DepRecorder staticLightRec;
-        if (staticOn && !drawDynamic && !definedMesh->skinned && definedMesh->contentHash == 0u)
+        if (staticOn && !drawDynamic && (!definedMesh->skinned || skinOptions().cache) && definedMesh->contentHash == 0u)
         {
             staticEntry = staticFindPass(staticKeyAO(atomic, staticOrdinal), g_targetRaster);
             if (!staticEntry)
@@ -4238,7 +4738,7 @@ namespace
             readNativeLighting(rdram, false, atomic, drawState, staticRecord ? &staticLightRec : nullptr);
         }
         stamp(8);
-        if (!prepareNativeSkinPalette(rdram, atomic, summary.geometry, ctx, runtime, drawState, definedMesh))
+        if (!prepareNativeSkinPalette(rdram, atomic, summary.geometry, ctx, runtime, drawState.skinPalette, definedMesh, summary.frame, model))
         {
             if (g_nativeErrors++ < 8u)
                 std::fprintf(stderr, "[p3fes-native] skin palette failed for atomic 0x%08X geometry 0x%08X\n",
@@ -4379,16 +4879,34 @@ namespace
             // verify mode: the cache said "reuse"; the full path's result must be what it kept
             ++g_static.verified;
             MeshDrawState effective = *staticEntry->record; // what the host would draw: the state with this draw's colours
+            if (staticEntry->light)
+                staticEntry->light->applyTo(effective);
+            if (staticEntry->uv)
+                effective.materialUvTransforms = *staticEntry->uv;
             if (staticVerifyColorsChanged)
                 for (size_t i = 0u; i < staticEntry->colorAddr.size() && i < effective.materialColors.size(); ++i)
                     std::memcpy(effective.materialColors[i].data(), &staticVerifyColors[i], 4u);
+            if (staticEntry->skinGeometry)
+            {
+                ++g_skinChecks.verified;
+                effective.skinPalette.assign(drawState.skinPalette.size(), p3fes::native_renderer::kIdentityMatrix);
+                // Compare the hit's pose with the full draw as well as checking
+                // optimized palette math against the original implementation.
+                prepareNativeSkinPalette(rdram, atomic, staticEntry->skinGeometry, ctx, runtime, effective.skinPalette,
+                                         definedMesh, staticEntry->frame, staticEntry->model);
+            }
             const char *field = staticCompare(effective, drawState);
+            if (!field && !effective.skinPalette.empty() && std::memcmp(effective.skinPalette.data(),
+                    drawState.skinPalette.data(), effective.skinPalette.size()*sizeof(Matrix4)))
+                field = "skinPalette";
+
             if (!field && staticEntry->meshId != meshId)
                 field = "meshId";
             if (!field && std::memcmp(staticEntry->model.data(), model.data(), sizeof(float) * 16u) != 0)
                 field = "model";
             if (field)
             {
+                if (staticEntry->skinGeometry) ++g_skinChecks.bad;
                 ++g_static.verifyBad;
                 static unsigned badLogs = 0u;
                 if (badLogs++ < 60u)
@@ -4582,17 +5100,8 @@ namespace
         const uint64_t address = static_cast<uint64_t>(base) + static_cast<uint64_t>(index) * sizeof(RwIm2DVertex);
         if (address + sizeof(RwIm2DVertex) > 0x02000000ull)
             return false;
-        RwIm2DVertex in{};
-        std::memcpy(&in, rdram + static_cast<uint32_t>(address), sizeof(in));
-        if (!std::isfinite(in.x) || !std::isfinite(in.y) || !std::isfinite(in.z))
-            return false;
-        out.x = in.x;
-        out.y = in.y;
-        out.z = in.z;
-        out.u = std::isfinite(in.u) ? in.u : 0.0f;
-        out.v = std::isfinite(in.v) ? in.v : 0.0f;
-        out.color = {colorByte(in.r), colorByte(in.g), colorByte(in.b), colorByte(in.a)};
-        return true;
+        p3fes_im2d::readVertex(rdram + static_cast<uint32_t>(address), &out.x, &out.u, out.color.data());
+        return p3fes_im2d::finiteBits(&out.x) && p3fes_im2d::finiteBits(&out.y) && p3fes_im2d::finiteBits(&out.z);
     }
 
     bool nativeIm2DTextured(const uint8_t *rdram)
@@ -4639,7 +5148,20 @@ namespace
             case 0x64u: // (Cs - Cd) * FIX + Cd; FIX = 0 leaves the colour alone (the draw only writes Z / alpha)
                 state.blend = fullGsAlphaDecode() && ((alpha >> 32u) & 0xFFu) == 0u ? ScreenBlend::DestinationOnly : ScreenBlend::Alpha;
                 break;
-            default: state.blend = ScreenBlend::Alpha; break;
+            case 0x52u: state.blend = fullGsAlphaDecode() ? ScreenBlend::DestinationAlphaSubtractive : ScreenBlend::Alpha; break; // Cd - Cs * Ad
+            case 0x44u: state.blend = ScreenBlend::Alpha; break;
+            case 0x24u: // (Cs - Cd) * FIX + Cs; FIX = 0: the draw's own colour
+                state.blend = ((alpha >> 32u) & 0xFFu) == 0u ? ScreenBlend::Opaque : ScreenBlend::Alpha;
+                break;
+            default:
+            {
+                static std::array<bool, 256> said{}; // each once
+                if (!std::exchange(said[alpha & 0xFFu], true))
+                    std::fprintf(stderr, "[p3fes-native] blend equation %02X fix %02X is drawn as plain alpha\n", static_cast<unsigned>(alpha & 0xFFu),
+                                 static_cast<unsigned>((alpha >> 32u) & 0xFFu));
+                state.blend = ScreenBlend::Alpha;
+                break;
+            }
             }
         }
         state.alphaOnlyWrite = g_gsColorMasked; // inside the FBMSK bracket: alpha-only write
@@ -4731,6 +5253,7 @@ namespace
         const uint32_t type = info.type & 0x07u;
         if ((type != 4u && type != 5u) || info.pixels != 0u)
             return false;
+        p3fes_native_packets::graphicsMemoryNeeded();
 
         uint32_t pluginOffset = 0u, tex0 = 0u;
         if (!readGuest(rdram, kRwRasterPluginOffset, pluginOffset) || !pluginOffset ||
@@ -4828,7 +5351,25 @@ namespace
             revision = 1u;
 
 #if defined(PLATFORM_VITA)
-        return ps2x_vita_present_software_frame_rgba(texture.rgba.data(), texture.width, texture.height) >= 0;
+        const int result = ps2x_vita_present_software_frame_rgba(texture.rgba.data(), texture.width, texture.height);
+        static const bool trace = [] {
+            const char *v = std::getenv("P3FES_SOFDEC_DIAG");
+            return v && *v == '1';
+        }();
+        if (trace && (revision == 1 || revision % 60 == 0))
+        {
+            unsigned visible = 0u, peak = 0u;
+            for (size_t i = 0; i + 3 < texture.rgba.size(); i += 4)
+            {
+                const unsigned level = std::max({texture.rgba[i], texture.rgba[i + 1], texture.rgba[i + 2]});
+                visible += level > 8;
+                peak = std::max(peak, level);
+            }
+            std::fprintf(stderr, "[sofdec-display] frame=%u size=%ux%u visible=%u peak=%u result=%d suppressed=%d\n",
+                         static_cast<unsigned>(revision), texture.width, texture.height, visible, peak, result,
+                         ps2x::gs::primitiveRasterSuppressed() ? 1 : 0);
+        }
+        return result >= 0;
 #else
 
         if (!g_nativeFrameActive)
@@ -4878,9 +5419,12 @@ namespace
         return (y1 | (((x >> 3u) & 1u) << 1u)) | (nx << 2u) | (ny << (logWidth + 1u));
     }
 
-    bool decodeNativeRaster(const uint8_t *rdram, uint32_t raster, TextureData &texture)
+    int g_decodedLowestAlpha = -1; // of the last picture that p3fes_raster_decode handled, -1 after the general loop
+    unsigned long long g_rasterFast = 0u, g_rasterGeneral = 0u;
+
+    // Where and how the pixels of a raster lie in guest RAM. False: nothing that can be decoded.
+    bool nativeRasterLayout(const uint8_t *rdram, uint32_t raster, RasterSummary &info, p3fes_raster_decode::Layout &layout)
     {
-        RasterSummary info;
         if (!inspectRaster(rdram, raster, info) || info.width <= 0 || info.height <= 0 ||
             info.width > 4096 || info.height > 4096 || info.stride <= 0)
             return false;
@@ -4930,11 +5474,6 @@ namespace
         if (paletteEntries && !guestPointer(info.palette, paletteEntries * paletteEntryBytes))
             return false;
 
-        texture.name = rasterTextureName(raster);
-        texture.width = static_cast<uint32_t>(info.width);
-        texture.height = static_cast<uint32_t>(info.height);
-        texture.rgba.resize(static_cast<size_t>(info.width) * static_cast<size_t>(info.height) * 4u);
-
         uint32_t swizzledWidth = static_cast<uint32_t>(info.width);
         if (swizzled8)
             swizzledWidth = std::max(swizzledWidth, 16u);
@@ -4943,8 +5482,88 @@ namespace
         uint32_t swizzledLogWidth = 0u;
         for (uint32_t w = 1u; w < swizzledWidth; w <<= 1u)
             ++swizzledLogWidth;
+        layout.ram = rdram;
+        layout.ramSize = PS2_RAM_SIZE;
+        layout.pixels = info.pixels;
+        layout.palette = info.palette;
+        layout.width = static_cast<uint32_t>(info.width);
+        layout.height = static_cast<uint32_t>(info.height);
+        layout.stride = static_cast<uint32_t>(info.stride);
+        layout.depth = static_cast<uint32_t>(info.depth);
+        layout.palette16 = paletteEntryBytes == 2u;
+        layout.swizzled8 = swizzled8;
+        layout.swizzled4 = swizzled4;
+        layout.swizzledWidth = swizzledWidth;
+        layout.swizzledLogWidth = swizzledLogWidth;
+        return true;
+    }
+
+    // For HD pictures that are fetched before the game shows the original (p3fes_hd_textures.h), on a thread of their own.
+    bool decodeRasterAhead(const uint8_t *rdram, uint32_t raster, TextureData &texture)
+    {
+        RasterSummary info;
+        p3fes_raster_decode::Layout layout;
+        if (!nativeRasterLayout(rdram, raster, info, layout) || layout.width > 1024u || layout.height > 512u)
+            return false;
+        texture.width = layout.width;
+        texture.height = layout.height;
+        texture.rgba.resize(static_cast<size_t>(layout.width) * layout.height * 4u);
+        uint8_t lowestAlpha = 0u;
+        return p3fes_raster_decode::decode(layout, texture.rgba.data(), lowestAlpha);
+    }
+
+    // Larger pictures with a palette go to the GPU as they are (TextureData::compact). Small ones share pages (screen_batch.h).
+    bool compactTexture(const p3fes_raster_decode::Layout &layout)
+    {
+#if defined(PLATFORM_VITA)
+        static const bool on = [] {
+            const char *v = std::getenv("P3FES_COMPACT_TEXTURES"), *dump = std::getenv("P3FES_TEXTURE_DUMP"), *diag = std::getenv("P3FES_TEXTURE_DIAG");
+            return !(v && *v == '0') && !(dump && *dump == '1') && !(diag && *diag == '1');
+        }();
+        const auto fits = [](uint32_t v) { return v >= 16u && v <= 1024u && (v & (v - 1u)) == 0u; };
+        return on && g_ps2CompactTextures.load(std::memory_order_relaxed) && (layout.depth == 8u || layout.depth == 4u) && fits(layout.width) &&
+               fits(layout.height) && (layout.width > 64u || layout.height > 64u);
+#else
+        return (void)layout, false;
+#endif
+    }
+
+    bool decodeNativeRaster(const uint8_t *rdram, uint32_t raster, TextureData &texture)
+    {
+        RasterSummary info;
+        p3fes_raster_decode::Layout layout;
+        if (!nativeRasterLayout(rdram, raster, info, layout))
+            return false;
+        texture.name = rasterTextureName(raster);
+        texture.width = static_cast<uint32_t>(info.width);
+        texture.height = static_cast<uint32_t>(info.height);
+        if (compactTexture(layout))
+        {
+            // As the game has it: a portrait of 512 x 512 took 13 ms here and 5 to 12 ms on the drawing thread as RGBA.
+            texture.numbers.resize(static_cast<size_t>(layout.width) * layout.height);
+            texture.palette.resize(256u);
+            if (p3fes_raster_decode::decodeNumbers(layout, texture.numbers.data(), texture.palette.data(), texture.lowestAlpha))
+            {
+                g_decodedLowestAlpha = texture.lowestAlpha;
+                ++g_rasterFast;
+                return true;
+            }
+            texture.numbers.clear();
+            texture.palette.clear();
+        }
+        texture.rgba.resize(static_cast<size_t>(info.width) * static_cast<size_t>(info.height) * 4u);
+
+        const uint32_t type = info.type & 0x07u, paletteEntryBytes = layout.palette16 ? 2u : 4u;
+        const bool swizzled8 = layout.swizzled8, swizzled4 = layout.swizzled4;
+        const uint32_t swizzledWidth = layout.swizzledWidth, swizzledLogWidth = layout.swizzledLogWidth;
         const uint32_t swizzledMask = (1u << (swizzledLogWidth + 2u)) - 1u;
-        for (int32_t y = 0; y < info.height; ++y)
+        // P3FES_FAST_RASTERS=0 decodes everything with the general loop below.
+        static const bool fastRasters = [] { const char *v = std::getenv("P3FES_FAST_RASTERS"); return !v || *v != '0'; }();
+        uint8_t lowestAlpha = 0u;
+        const bool decoded = fastRasters && p3fes_raster_decode::decode(layout, texture.rgba.data(), lowestAlpha);
+        g_decodedLowestAlpha = decoded ? lowestAlpha : -1;
+        ++(decoded ? g_rasterFast : g_rasterGeneral);
+        for (int32_t y = decoded ? info.height : 0; y < info.height; ++y)
         {
             const uint64_t rowOffset = static_cast<uint64_t>(static_cast<uint32_t>(y)) *
                                        static_cast<uint32_t>(info.stride);
@@ -5039,13 +5658,14 @@ namespace
         if (!g_im2dTextureDiagPrinted.exchange(true, std::memory_order_relaxed))
             std::fprintf(stderr,
                          "[p3fes-native] first native texture: raster=0x%08X type=%u fmt=0x%02X %dx%d depth=%d swizzle=%u\n",
-                         raster, type, info.format, info.width, info.height, info.depth,
+                         raster, static_cast<unsigned>(info.type & 0x07u), info.format, info.width, info.height, info.depth,
                          swizzled8 ? 8u : (swizzled4 ? 4u : 0u));
         return true;
     }
 
     void retireNativeRaster(uint32_t raster, uint64_t generation)
     {
+        p3fes_hd_textures::rasterGone(raster);
         p3fes_native_texture_access::forgetRaster(raster);
         const auto found = g_nativeRasterResources.find(raster);
         if (found == g_nativeRasterResources.end() || found->second.version.generation != generation)
@@ -5053,7 +5673,100 @@ namespace
         p3fes_native_present::retireTexture(found->second.textureName);
         g_textureMinAlpha.erase(found->second.textureName);
         ++g_minAlphaVersion;
+        if (found->second.ahead)
+        {
+            ++g_ahead.unused;
+            g_ahead.bytes -= found->second.bytes;
+        }
         g_nativeRasterResources.erase(found);
+    }
+
+    // Meshes retired since the last draw, whose static records still have to go: the table has thousands of entries, so it
+    // is searched once for all of them at the next draw (staticForgetRetired) and not once per mesh. Leaving a room frees
+    // a hundred geometries in one frame: 22 of the 98 ms of the longest one in fast44prof-1.log were in this hook.
+    std::vector<MeshId> g_retiredStatic;
+    void staticForgetRetired()
+    {
+        std::sort(g_retiredStatic.begin(), g_retiredStatic.end());
+        for (StaticAtomicEntry *entry : g_staticTable)
+            if (entry && entry->meshId != 0u && std::binary_search(g_retiredStatic.begin(), g_retiredStatic.end(), entry->meshId))
+                *entry = StaticAtomicEntry{};
+        g_retiredStatic.clear();
+    }
+
+    // Forgets everything decoded from a geometry the game is about to free.
+    void retireGeometry(const uint8_t *rdram, uint32_t geometry)
+    {
+        bool retired = false;
+        if (const auto ahead = g_meshesAhead.find(geometry); ahead != g_meshesAhead.end())
+        {
+            ++g_aheadMeshes.unused;
+            g_aheadMeshes.bytes -= ahead->second.bytes;
+            g_meshesAhead.erase(ahead);
+        }
+        for (MeshWaiting &waiting : g_meshesWaiting)
+            if (waiting.geometry == geometry)
+                waiting.geometry = 0u;
+        const auto forget = [&](std::unordered_map<MeshId, DefinedMeshInfo>::iterator it) {
+            const MeshId id = it->first;
+            DefinedMeshSlot &slot = g_definedMeshCache[((id * 0x9E3779B97F4A7C15ull) >> 56) & 255u];
+            if (slot.id == id)
+                slot = {};
+            g_retiredStatic.push_back(id);
+            g_skinDiagnosticSamples.erase(id);
+            p3fes_native_present::retireMesh(id);
+            ++g_retiredGeometryMeshes;
+            retired = true;
+            return g_definedMeshes.erase(it);
+        };
+        // Every living mesh of this address has the present generation (it goes up below, when they have all gone), so
+        // the ids are known: one per shape.
+        int32_t shapes = 0;
+        if (readGuest(rdram, geometry + kGeometryNumMorphTargetsOffset, shapes) && shapes >= 0 && shapes <= 64)
+        {
+            for (uint32_t shape = 0u; shape < std::max(1u, static_cast<uint32_t>(shapes)); ++shape)
+                if (const auto it = g_definedMeshes.find(geometryMeshId(geometry, shape)); it != g_definedMeshes.end())
+                    forget(it);
+        }
+        else
+            for (auto it = g_definedMeshes.begin(); it != g_definedMeshes.end();)
+                if ((it->first >> 63u) != 0u || static_cast<uint32_t>(it->first >> 16u) != geometry)
+                    ++it;
+                else
+                    it = forget(it);
+        if (retired)
+        {
+            uint32_t &generation = g_geometryGenerations[geometry];
+            generation = (generation + 1u) & 0x3FFFu;
+            static const bool resourceDiag = [] { const char *v = std::getenv("P3FES_RESOURCE_DIAG"); return v && *v == '1'; }();
+            static uint64_t nextReport = 1u;
+            if (resourceDiag && g_retiredGeometryMeshes >= nextReport)
+            {
+                nextReport = g_retiredGeometryMeshes + 50u;
+                std::fprintf(stderr, "[p3fes-native] retired meshes=%llu live=%u\n",
+                             static_cast<unsigned long long>(g_retiredGeometryMeshes), static_cast<unsigned>(g_definedMeshes.size()));
+            }
+        }
+    }
+
+    std::atomic<PS2Runtime::RecompiledFunction> g_originalGeometryDestroy{nullptr};
+    // RpGeometryDestroy(a0 = geometry) drops a reference and frees the geometry with the last one. It can yield and
+    // resume at an interior PC, so the work is done before the original runs.
+    void p3fesGeometryDestroy(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx && ctx->pc == kRpGeometryDestroy)
+        {
+            const uint32_t geometry = getRegU32(ctx, 4u);
+            int16_t references = 0;
+            if (guestPointer(geometry, kGeometryRefCountOffset + 2u) &&
+                readGuest(rdram, geometry + kGeometryRefCountOffset, references) && references <= 1)
+            {
+                retireGeometry(rdram, geometry);
+                p3fes_native_collision::forget(geometry);
+            }
+        }
+        if (const PS2Runtime::RecompiledFunction original = g_originalGeometryDestroy.load(std::memory_order_acquire))
+            original(rdram, ctx, runtime);
     }
 
     bool prepareNativeRasterTexture(const uint8_t *rdram, uint32_t raster, std::string &textureName)
@@ -5133,6 +5846,29 @@ namespace
         }
         const auto version = p3fes_native_rasters::version(raster);
         const auto found = g_nativeRasterResources.find(raster);
+        if (found != g_nativeRasterResources.end() && found->second.ahead)
+        {
+            // Made ahead of time: right only if the guest's bytes are still the ones it was made from.
+            const uint64_t start = ps2xFrameHistNowUs();
+            NativeRasterResource &resource = found->second;
+            resource.ahead = false;
+            g_ahead.bytes -= resource.bytes;
+            RasterSummary info;
+            p3fes_raster_decode::Layout layout;
+            uint64_t source = 0u;
+            const bool sameVersion = resource.version.generation == version.generation && resource.version.revision == version.revision;
+            const bool right = sameVersion && nativeRasterLayout(rdram, raster, info, layout) &&
+                               p3fes_raster_decode::sourceHash(layout, source) && source == resource.source;
+            ++(right ? g_ahead.used : sameVersion ? g_ahead.changed : g_ahead.rewritten);
+            if (start != 0u)
+                g_firstUse.checkUs += ps2xFrameHistNowUs() - start;
+            ++g_firstUse.checked;
+            if (!right && sameVersion)
+            {
+                p3fes_native_rasters::invalidate(raster); // a new name, as after any other change
+                return prepareNativeRasterTexture(rdram, raster, textureName);
+            }
+        }
         if (found != g_nativeRasterResources.end() &&
             found->second.version.generation == version.generation && found->second.version.revision == version.revision)
         {
@@ -5144,8 +5880,10 @@ namespace
         // Resource preparation happens once at the first bind after creation
         // or an explicit image/palette update. Draws only look up its version;
         // they never inspect or hash the texture's source bytes.
+        const uint64_t firstStart = ps2xFrameHistNowUs();
         TextureData texture;
         if (!decodeNativeRaster(rdram, raster, texture)) return false;
+        const uint32_t textureBytes = static_cast<uint32_t>(texture.bytes());
         if (found != g_nativeRasterResources.end())
         {
             p3fes_native_present::retireTexture(found->second.textureName);
@@ -5186,17 +5924,227 @@ namespace
         }
         {
             uint8_t lowest = 255u;
-            for (size_t i = 3u; i < texture.rgba.size() && lowest != 0u; i += 4u)
-                lowest = std::min(lowest, texture.rgba[i]);
+            if (g_decodedLowestAlpha >= 0)
+                lowest = static_cast<uint8_t>(g_decodedLowestAlpha);
+            else
+                for (size_t i = 3u; i < texture.rgba.size() && lowest != 0u; i += 4u)
+                    lowest = std::min(lowest, texture.rgba[i]);
             g_textureMinAlpha[textureName] = lowest;
             ++g_minAlphaVersion;
         }
-        p3fes_native_present::defineTexture(texture, version.revision);
+        p3fes_native_present::defineTexture(std::move(texture), version.revision); // its name went to textureName above
         NativeRasterResource &resource = g_nativeRasterResources[raster];
-        resource = {version, textureName};
+        resource = {version, textureName, false, 0u, textureBytes};
         cached = {raster, lifecycleEpoch, &resource.textureName};
         ++g_texturePrepares;
+        if (firstStart != 0u)
+            g_firstUse.textureUs += ps2xFrameHistNowUs() - firstStart;
+        ++g_firstUse.textures;
+        g_firstUse.textureKb += textureBytes / 1024u;
         return true;
+    }
+
+    // Textures of a new room, a new fight or a new effect before they are drawn. The game loads and writes them over
+    // several frames that leave the game thread idle, and then the first picture had to decode them all at once (part of
+    // the 90 to 105 ms of that frame in fast44prof-1.log). Runs after a frame's picture has been handed over and only
+    // while the frame has time left; what does not fit waits for the next frame or for its first draw, as before.
+    // P3FES_TEXTURES_AHEAD=0 turns it off.
+    void prepareTexturesAhead(const uint8_t *rdram)
+    {
+        static const bool on = [] { const char *v = std::getenv("P3FES_TEXTURES_AHEAD"); return !v || *v != '0'; }();
+        struct Waiting
+        {
+            uint32_t raster, frame;
+        };
+        static std::vector<uint32_t> written;
+        static std::vector<Waiting> waiting;
+        static size_t next = 0u;
+        static uint32_t frame = 0u;
+        constexpr uint32_t kFrameUs = 26000u, kPixelsPerUs = 40u, kMostBytes = 8u << 20u;
+        ++frame;
+        p3fes_native_rasters::takeWritten(written);
+        static const bool diag = [] { const char *v = std::getenv("P3FES_TEXTURES_AHEAD"); return v && *v == '2'; }();
+        if (diag && (!written.empty() || next != waiting.size()))
+            std::fprintf(stderr, "[p3fes-ahead] picture %u game frame %u age %.1f ms written=%u waiting=%u made=%u\n", frame, g_ps2FrameRelease.load(std::memory_order_relaxed),
+                         ps2xFrameAgeUs() / 1000.0, static_cast<unsigned>(written.size()), static_cast<unsigned>(waiting.size() - next), g_ahead.made);
+        if (on && p3fes_native_present::active())
+            for (const uint32_t raster : written)
+                waiting.push_back({raster, frame});
+        written.clear();
+        if (next == waiting.size())
+        {
+            waiting.clear();
+            next = 0u;
+            return;
+        }
+        const uint32_t begin = ps2xFrameAgeUs(), before = g_ahead.made;
+        static std::vector<Waiting> large;
+        // Written in an earlier frame: a write in progress is not looked at.
+        for (; next < waiting.size() && waiting[next].frame != frame; ++next)
+        {
+            if (frame - waiting[next].frame > 150u)
+                continue; // five seconds without room for it
+            const uint32_t raster = waiting[next].raster, age = ps2xFrameAgeUs();
+            if (age > kFrameUs || g_ahead.bytes > kMostBytes)
+            {
+                ++g_ahead.late;
+                break;
+            }
+            if (!p3fes_native_rasters::exists(raster) || g_nativeRasterResources.find(raster) != g_nativeRasterResources.end() ||
+                isCameraTextureRaster(rdram, raster))
+                continue;
+            RasterSummary info;
+            p3fes_raster_decode::Layout layout;
+            uint64_t source = 0u;
+            if (!nativeRasterLayout(rdram, raster, info, layout) || info.lock != 0u)
+            {
+                ++(info.lock != 0u ? g_ahead.locked : g_ahead.other);
+                continue;
+            }
+            const uint32_t us = layout.width * layout.height / (compactTexture(layout) ? 120u : kPixelsPerUs);
+            if (us > 20000u)
+                continue; // too large for one frame's rest, left to its first draw (640 x 512 still fits, with 16 ms)
+            if (age + us > kFrameUs)
+            {
+                if (us <= kFrameUs / 2u)
+                    break;
+                large.push_back(waiting[next]); // needs a quiet frame: the others do not wait for it
+                continue;
+            }
+            if (!p3fes_raster_decode::sourceHash(layout, source))
+                continue;
+            const FirstUse firstUse = g_firstUse; // not the work of a draw
+            std::string name;
+            if (prepareNativeRasterTexture(rdram, raster, name))
+            {
+                RasterNameCacheSlot &cached = g_rasterNameCache[(raster >> 4u) & 127u];
+                if (cached.raster == raster)
+                    cached = {}; // the first draw has to come through the check
+                NativeRasterResource &resource = g_nativeRasterResources[raster];
+                resource.ahead = true;
+                resource.source = source;
+                g_ahead.bytes += resource.bytes;
+                ++g_ahead.made;
+            }
+            g_firstUse = firstUse;
+        }
+        waiting.insert(waiting.end(), large.begin(), large.end());
+        large.clear();
+        if (g_ahead.made != before)
+        {
+            ++g_ahead.frames;
+            g_ahead.us += ps2xFrameAgeUs() - begin;
+        }
+    }
+
+    // The mesh made ahead for this draw, if the guest's bytes are still what it was made from.
+    std::shared_ptr<const MeshData> takeMeshAhead(const uint8_t *rdram, const AtomicSummary &summary, MeshId meshId, DefinedMeshInfo &info)
+    {
+        const auto found = g_meshesAhead.find(summary.geometry);
+        if (found == g_meshesAhead.end())
+            return nullptr;
+        MeshAhead ahead = std::move(found->second);
+        g_meshesAhead.erase(found);
+        g_aheadMeshes.bytes -= ahead.bytes;
+        MeshData flags;
+        MeshId id = 0u;
+        p3fes_mesh_decode::Input in;
+        uint32_t materialArray = 0u;
+        if (ahead.id != meshId || !nativeMeshInput(rdram, summary, flags, id, in, materialArray) || id != meshId || flags.lighting != ahead.mesh->lighting ||
+            flags.boneCount != ahead.mesh->boneCount || p3fes_mesh_decode::sourceHash(in) != ahead.source)
+        {
+            ++g_aheadMeshes.changed;
+            return nullptr;
+        }
+        ++g_aheadMeshes.used;
+        ++g_firstUse.meshesReady;
+        info = ahead.info;
+        return std::move(ahead.mesh);
+    }
+
+    // The same for the meshes of a new room and of the people in it. RpAtomicSetGeometry names them: the game calls it when
+    // a geometry has been read completely. P3FES_MESHES_AHEAD=0 turns it off.
+    void prepareMeshesAhead(const uint8_t *rdram)
+    {
+        static uint32_t frame = 0u;
+        static size_t next = 0u;
+        static float usPerPiece = 1.5f; // vertex or triangle; learned from the meshes made here
+        constexpr uint32_t kFrameUs = 26000u, kMostBytes = 6u << 20u;
+        ++frame;
+        if (g_meshesWaiting.empty())
+            return;
+        const uint32_t begin = ps2xFrameAgeUs(), before = g_aheadMeshes.made;
+        for (; next < g_meshesWaiting.size(); ++next)
+        {
+            MeshWaiting &waiting = g_meshesWaiting[next];
+            if (waiting.frame == 0u)
+                waiting.frame = frame;
+            if (waiting.frame == frame)
+                break; // from the next frame on
+            if (waiting.geometry == 0u || frame - waiting.frame > 150u || g_meshesAhead.find(waiting.geometry) != g_meshesAhead.end())
+                continue;
+            AtomicSummary summary;
+            if (!inspectAtomic(rdram, waiting.atomic, summary) || summary.geometry != waiting.geometry || summary.vertices == 0u || summary.triangles == 0u)
+            {
+                ++g_aheadMeshes.other;
+                continue;
+            }
+            const uint32_t pieces = summary.vertices + summary.triangles, age = ps2xFrameAgeUs();
+            const uint32_t us = static_cast<uint32_t>(static_cast<float>(pieces) * usPerPiece);
+            if (us > kFrameUs / 2u)
+                continue; // left to its first draw
+            if (age + us > kFrameUs || g_aheadMeshes.bytes > kMostBytes)
+            {
+                ++g_aheadMeshes.late;
+                break;
+            }
+            MeshAhead ahead;
+            MeshData mesh;
+            if (!decodeNativeMesh(rdram, summary, mesh, ahead.id, &ahead.source) || g_definedMeshes.find(ahead.id) != g_definedMeshes.end())
+                continue;
+            ahead.info = describeMesh(mesh);
+            ahead.bytes = static_cast<uint32_t>(mesh.vertices.size() * sizeof(Vertex) + mesh.indices.size() * sizeof(uint32_t));
+            ahead.mesh = std::make_shared<const MeshData>(std::move(mesh));
+            g_aheadMeshes.bytes += ahead.bytes;
+            ++g_aheadMeshes.made;
+            g_meshesAhead.emplace(waiting.geometry, std::move(ahead));
+            if (pieces > 200u)
+                usPerPiece = std::clamp(usPerPiece * 0.75f + 0.25f * static_cast<float>(ps2xFrameAgeUs() - age) / static_cast<float>(pieces), 0.05f, 5.0f);
+        }
+        if (next == g_meshesWaiting.size())
+        {
+            g_meshesWaiting.clear();
+            next = 0u;
+        }
+        else
+            for (size_t i = next; i < g_meshesWaiting.size(); ++i) // the new ones begin to wait now
+                if (g_meshesWaiting[i].frame == 0u)
+                    g_meshesWaiting[i].frame = frame;
+        if (g_aheadMeshes.made != before)
+        {
+            ++g_aheadMeshes.frames;
+            g_aheadMeshes.us += ps2xFrameAgeUs() - begin;
+        }
+    }
+
+    constexpr uint32_t kRpAtomicSetGeometry = 0x004919B0u;
+    std::atomic<PS2Runtime::RecompiledFunction> g_originalAtomicSetGeometry{nullptr};
+    void p3fesAtomicSetGeometry(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc == kRpAtomicSetGeometry && g_nativeEnabled.load(std::memory_order_relaxed) && p3fes_native_present::active())
+            if (const uint32_t geometry = getRegU32(ctx, 5u); geometry != 0u && g_meshesWaiting.size() < 4096u)
+                g_meshesWaiting.push_back({getRegU32(ctx, 4u), geometry, 0u});
+        g_originalAtomicSetGeometry.load(std::memory_order_acquire)(rdram, ctx, runtime);
+    }
+
+    void reportFirstUse()
+    {
+        const FirstUse &f = g_firstUse;
+        if (f.textureUs + f.meshUs + f.checkUs > 4000u && g_ps2Measuring.load(std::memory_order_relaxed))
+            std::fprintf(stderr, "[p3fes-first] frame=%u textures n=%u %u KB %.1f ms | made ahead n=%u, check %.1f ms | meshes n=%u (%u ready) vertices=%u triangles=%u %.1f ms\n",
+                         g_ps2FrameRelease.load(std::memory_order_relaxed), f.textures, f.textureKb, f.textureUs / 1000.0, f.checked, f.checkUs / 1000.0,
+                         f.meshes, f.meshesReady, f.vertices, f.triangles, f.meshUs / 1000.0);
+        g_firstUse = {};
     }
 
     bool prepareNativeIm2DTexture(const uint8_t *rdram, std::string &textureName)
@@ -5233,8 +6181,11 @@ namespace
         p3fes_native_present::drawScreenTriangles(std::move(vertices), kRwScreenWidth, kRwScreenHeight, std::move(textureName), state);
     }
 
+    inline void im2dStateFor(const uint8_t *rdram, uint64_t flags, ScreenDrawState &out);
+
+    template<class Indices>
     bool drawNativeIm2DTriangles(uint8_t *rdram, uint32_t vertices, uint32_t vertexCount,
-                                 const std::vector<uint16_t> &triangles)
+                                 const Indices &triangles, bool cachedState = false)
     {
         if (g_gsColorMasked && g_maskDropIm2d)
         {
@@ -5273,7 +6224,15 @@ namespace
         if (nativeIm2DTextured(rdram) && !prepareNativeIm2DTexture(rdram, textureName))
             return false;
         if (p3fes_native_ui::g_prof.mode) { p3fes_native_ui::note(p3fes_native_ui::Im2dTexture, probeT0); probeT0 = p3fes_native_ui::stamp(); }
-        const auto drawState = nativeIm2DState(rdram);
+        ScreenDrawState drawState;
+        if (cachedState)
+        {
+            uint64_t flags = 0;
+            readGuest(rdram, kRwRenderFlags, flags);
+            im2dStateFor(rdram, flags, drawState);
+        }
+        else
+            drawState = nativeIm2DState(rdram);
         if (p3fes_native_ui::g_prof.mode) { p3fes_native_ui::note(p3fes_native_ui::Im2dState, probeT0); probeT0 = p3fes_native_ui::stamp(); }
         uint64_t zbuf = 0;
         readGuest(rdram, kRwZbuf1, zbuf);
@@ -5466,9 +6425,11 @@ namespace
             const char *mask = std::getenv("P3FES_MASK_DIAG");
             const char *screen = std::getenv("P3FES_SCREEN_STATE_DIAG");
             const char *glow = std::getenv("P3FES_DEBUG_GLOW_ALPHA");
-            return (mask && std::atoi(mask) >= 2) || (screen && *screen == '1') || (glow && std::atoi(glow) >= 0);
+            const char *shadow = std::getenv("P3FES_SHADOW_DIAG");
+            return (mask && std::atoi(mask) >= 2) || (screen && *screen == '1') || (glow && std::atoi(glow) >= 0) || (shadow && *shadow == '1');
         }();
-        if (anyDiag || g_diagEnabled.load(std::memory_order_relaxed) || g_targetRaster)
+        // In a picture that is drawn into (g_targetRaster) the record is the same as on the screen.
+        if (anyDiag || g_diagEnabled.load(std::memory_order_relaxed))
             return false;
         if (g_gsColorMasked && g_maskDropIm2d)
         {
@@ -5526,6 +6487,60 @@ namespace
         if (done && p3fes_native_ui::g_prof.mode)
             p3fes_native_ui::note(p3fes_native_ui::Im2dTotal, probeBegin);
         return done;
+    }
+
+    // Haze sprites (p3fes_native_haze.cpp): texture and states once for each of the two passes, then only corners. The records are
+    // those of the Im2D hook.
+    struct HazePass
+    {
+        std::string texture;
+        ScreenDrawState state;
+        float z = 0.0f;
+    };
+    HazePass g_hazePasses[2];
+    bool hazePrepare(uint8_t *rdram, int pass, bool alphaOnly)
+    {
+        static const bool anyDiag = [] {
+            const char *mask = std::getenv("P3FES_MASK_DIAG");
+            const char *screen = std::getenv("P3FES_SCREEN_STATE_DIAG");
+            const char *glow = std::getenv("P3FES_DEBUG_GLOW_ALPHA");
+            return (mask && std::atoi(mask) >= 1) || (screen && *screen == '1') || (glow && std::atoi(glow) >= 0);
+        }();
+        if (anyDiag || g_diagEnabled.load(std::memory_order_relaxed) || !g_im2dDiagPrinted.load(std::memory_order_relaxed) || g_targetRaster ||
+            g_maskDropIm2d || g_gsColorMasked || p3fes_native_camera::inTextureCamera())
+            return false;
+        HazePass &out = g_hazePasses[pass];
+        uint64_t flags = 0u, zbuf = 0u;
+        std::memcpy(&flags, rdram + kRwRenderFlags, 8u);
+        std::memcpy(&zbuf, rdram + kRwZbuf1, 8u);
+        out.texture.clear();
+        if ((flags & kGsPrimTextureEnable) != 0u && !prepareNativeIm2DTexture(rdram, out.texture))
+            return false;
+        std::memcpy(&out.z, rdram + 0x960088u, 4u);
+        if (!p3fes_im2d::finiteBits(&out.z))
+            return false;
+        out.z = p3fes_im2d::normalizedDepth(out.z, p3fes_im2d::inverseDepthRange(zbuf));
+        g_gsColorMasked = alphaOnly && g_originalColorMaskOn.load(std::memory_order_relaxed) != nullptr;
+        out.state = nativeIm2DState(rdram);
+        g_gsColorMasked = false;
+        return ensureNativeFrame(rdram);
+    }
+    void hazeSubmit(int pass, const float (&xy)[4][2], const float (&uv)[4][2], uint32_t colour, const uint8_t (&order)[6])
+    {
+        const HazePass &in = g_hazePasses[pass];
+        std::vector<ScreenVertex> out(6u);
+        for (uint32_t i = 0u; i < 6u; ++i)
+        {
+            const uint32_t k = order[i];
+            ScreenVertex &v = out[i];
+            v.x = xy[k][0];
+            v.y = xy[k][1];
+            v.z = in.z;
+            v.u = p3fes_im2d::finiteBits(&uv[k][0]) ? uv[k][0] : 0.0f;
+            v.v = p3fes_im2d::finiteBits(&uv[k][1]) ? uv[k][1] : 0.0f;
+            std::memcpy(v.color.data(), &colour, 4u);
+        }
+        submitIm2DTriangles(std::move(out), std::string(in.texture), in.state);
     }
 
     // The guest entry's quad: vertices read from guest memory once
@@ -5858,6 +6873,48 @@ namespace
                     }
                     if (readGuest(rdram, kRwTest1, gsTest) && ((gsTest >> 12u) & 0x3u) == 1u && !drawState.depthWrite)
                         drawState.alphaTest.enabled = false;
+#if defined(PLATFORM_VITA)
+                    // Compare the same receiver without reloading the field between controls.
+                    static const bool probe = [] {
+                        const char *v = std::getenv("P3FES_RECEIVER_PROBE");
+                        return v && *v == '1';
+                    }();
+                    uint32_t raster = 0;
+                    RasterSummary info;
+                    if (!probe && drawState.depthTest && !drawState.depthWrite &&
+                        (gsAlpha & 0xFFu) == 0x44u && readGuest(rdram, kRwCurrentRaster, raster) &&
+                        inspectRaster(rdram, raster, info) && info.width == 128 && info.height == 128)
+                    {
+                        p3fes_renderware_detail::clipShadowReceiver(mesh);
+                        if (mesh.indices.empty())
+                            return true;
+                    }
+                    if (probe)
+                    {
+                        using Clock = std::chrono::steady_clock;
+                        static const auto start = Clock::now();
+                        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
+                        const int phase = (elapsed / 5000) % 5;
+                        static int previous = -1;
+                        if (phase != previous)
+                        {
+                            std::fprintf(stderr, "[receiver-probe] ms=%u phase=%d vertices=%u depth=%d cull=%u\n",
+                                         static_cast<unsigned>(elapsed), phase, static_cast<unsigned>(mesh.vertices.size()),
+                                         drawState.depthTest ? 1 : 0, static_cast<unsigned>(drawState.cullMode));
+                            previous = phase;
+                        }
+                        if (phase == 1 || phase >= 3)
+                            drawState.depthTest = false;
+                        if (phase >= 2)
+                            drawState.cullMode = MeshDrawState::CullMode::None;
+                        if (phase == 4)
+                        {
+                            mesh.materials[0].textureName.clear();
+                            for (auto &vertex : mesh.vertices)
+                                vertex.color = {255, 0, 255, 128};
+                        }
+                    }
+#endif
                 }
                 if (mesh.materials[0].textureName.rfind("rt.", 0) == 0 && shadowDiag(rdram, "receiver-im3d"))
                     for (const Vertex &v : mesh.vertices)
@@ -5982,19 +7039,194 @@ namespace
         nativeIm2DResult(ctx);
     }
 
+    bool &im2dTriangleFast()
+    {
+        static bool fast = [] { const char *v = std::getenv("P3FES_IM2D_TRIANGLE"); return v && *v == '1'; }();
+        return fast;
+    }
+
+    // The game's 2-D parts draw a sprite as the triangles (0,1,2) and (0,2,3) of the same four corners, right after each
+    // other. The second one is added to the draw of the first, with the texture and the states of the first, if
+    //   - the state words, the raster and the corners 0 and 2 are the same and nothing was drawn in between,
+    //   - the corners 1 and 3 lie inside the box of 0 and 2, in place and in texture (then both halves have the same box and
+    //     every rule of the present layer and of the renderer decides the same for them), on different sides of the diagonal
+    //     (then no pixel belongs to both, so the order of the two does not matter),
+    //   - no rule looks at neighbours: draws into alpha only and draws that read alpha stay apart.
+    // The present layer still counts such a draw as two (ScreenDraw::halves).
+    struct SpriteHalf
+    {
+        uint64_t mark = 0u; // 0: none waits
+        uint64_t rasterEpoch = 0u;
+        uint64_t flags = 0u, zbuf = 0u;
+        uint32_t verts = 0u, raster = 0u;
+        ScreenVertex corner0, corner1, corner2;
+    };
+    SpriteHalf g_spriteHalf;
+
+    inline bool spriteStateKept(const uint8_t *rdram, uint64_t flags, uint64_t zbuf)
+    {
+        uint64_t w[6];
+        w[0] = flags;
+        std::memcpy(&w[1], rdram + kRwAlpha1, 8u);
+        std::memcpy(&w[2], rdram + kRwClamp1, 8u);
+        std::memcpy(&w[3], rdram + kRwTex1, 8u);
+        std::memcpy(&w[4], rdram + kRwTest1, 8u);
+        w[5] = zbuf;
+        const Im2DStateCache &c = g_im2dStateCache; // it still holds the first half's, or nothing was drawn right before
+        return c.valid && c.masked == g_gsColorMasked && std::memcmp(c.words, w, sizeof(w)) == 0;
+    }
+
+    // Nothing that wants every triangle on its own, no pass into a texture
+    inline bool spritesUsual(uint32_t verts)
+    {
+        static const bool anyDiag = [] {
+            const char *mask = std::getenv("P3FES_MASK_DIAG");
+            const char *screen = std::getenv("P3FES_SCREEN_STATE_DIAG");
+            const char *glow = std::getenv("P3FES_DEBUG_GLOW_ALPHA");
+            return (mask && std::atoi(mask) >= 1) || (screen && *screen == '1') || (glow && std::atoi(glow) >= 0);
+        }();
+        return !anyDiag && !g_diagEnabled.load(std::memory_order_relaxed) && !g_targetRaster && !g_gsColorMasked && !p3fes_native_camera::inTextureCamera() &&
+            verts % 4u == 0u && verts <= 0x02000000u - 4u * sizeof(RwIm2DVertex);
+    }
+
+    inline bool spriteStateJoins(const ScreenDrawState &state, const std::string &textureName)
+    {
+        return !state.alphaOnlyWrite && state.blend != ScreenBlend::DestinationAlphaAdditive && state.blend != ScreenBlend::DestinationAlpha &&
+               state.blend != ScreenBlend::DestinationAlphaSubtractive &&
+            textureName.compare(0, 3, "rt.") != 0;
+    }
+
+    // One triangle of a sprite. False: the generic path draws it.
+    bool im2dHalf(uint8_t *rdram, uint32_t verts, uint32_t i1, uint32_t i2)
+    {
+        SpriteHalf &half = g_spriteHalf;
+        const uint64_t mark = half.mark;
+        half.mark = 0u;
+        if (!spritesUsual(verts))
+            return false;
+        uint64_t flags = 0u, zbuf = 0u;
+        uint32_t raster = 0u;
+        std::memcpy(&flags, rdram + kRwRenderFlags, 8u);
+        std::memcpy(&zbuf, rdram + kRwZbuf1, 8u);
+        std::memcpy(&raster, rdram + kRwCurrentRaster, 4u);
+        const float inverseDepth = p3fes_im2d::inverseDepthRange(zbuf);
+        ScreenVertex v[3];
+        const uint32_t index[3] = {0u, i1, i2};
+        for (uint32_t i = 0u; i < 3u; ++i)
+        {
+            if (!readIm2DVertex(rdram, verts, index[i], v[i]))
+                return false;
+            v[i].z = p3fes_im2d::normalizedDepth(v[i].z, inverseDepth);
+        }
+        if (i1 == 1u)
+        {
+            ++p3fes_native_panels::pairs().first;
+            std::string textureName;
+            const bool textured = (flags & kGsPrimTextureEnable) != 0u;
+            if (textured && (!raster || !prepareNativeRasterTexture(rdram, raster, textureName)))
+                return false;
+            ScreenDrawState state;
+            im2dStateFor(rdram, flags, state);
+            const bool joins = spriteStateJoins(state, textureName);
+            if (!ensureNativeFrame(rdram))
+                return false;
+            std::vector<ScreenVertex> out;
+            out.reserve(6u);
+            out.assign(v, v + 3);
+            p3fes_native_present::drawScreenTriangles(std::move(out), kRwScreenWidth, kRwScreenHeight, std::move(textureName), state);
+            if (joins)
+            {
+                half.mark = p3fes_native_present::screenDrawMark();
+                half.rasterEpoch = p3fes_native_rasters::epoch();
+                half.flags = flags;
+                half.zbuf = zbuf;
+                half.verts = verts;
+                half.raster = raster;
+                half.corner0 = v[0];
+                half.corner1 = v[1];
+                half.corner2 = v[2];
+            }
+            return true;
+        }
+        const bool same = mark != 0u && half.verts == verts && half.raster == raster && half.flags == flags && half.zbuf == zbuf &&
+            half.rasterEpoch == p3fes_native_rasters::epoch() && std::memcmp(&half.corner0, &v[0], sizeof(v[0])) == 0 &&
+            std::memcmp(&half.corner2, &v[1], sizeof(v[1])) == 0 && spriteStateKept(rdram, flags, zbuf) && p3fes_im2d::spriteJoins(v[0], half.corner1, v[1], v[2]);
+        if (same && ensureNativeFrame(rdram) && p3fes_native_present::joinScreenHalf(mark, v))
+        {
+            ++p3fes_native_panels::pairs().joined;
+            return true;
+        }
+        ++p3fes_native_panels::pairs().apart;
+        return false;
+    }
+
+    // Both triangles at once, for native code that draws whole sprites
+    bool im2dSpriteWhole(uint8_t *rdram, uint32_t verts)
+    {
+        g_spriteHalf.mark = 0u;
+        if (!g_im2dDiagPrinted.load(std::memory_order_relaxed) || !spritesUsual(verts))
+            return false;
+        uint64_t flags = 0u, zbuf = 0u;
+        uint32_t raster = 0u;
+        std::memcpy(&flags, rdram + kRwRenderFlags, 8u);
+        std::memcpy(&zbuf, rdram + kRwZbuf1, 8u);
+        std::memcpy(&raster, rdram + kRwCurrentRaster, 4u);
+        const float inverseDepth = p3fes_im2d::inverseDepthRange(zbuf);
+        ScreenVertex v[4];
+        for (uint32_t i = 0u; i < 4u; ++i)
+        {
+            if (!readIm2DVertex(rdram, verts, i, v[i]))
+                return false;
+            v[i].z = p3fes_im2d::normalizedDepth(v[i].z, inverseDepth);
+        }
+        if (!p3fes_im2d::spriteJoins(v[0], v[1], v[2], v[3]))
+            return false;
+        std::string textureName;
+        if ((flags & kGsPrimTextureEnable) != 0u && (!raster || !prepareNativeRasterTexture(rdram, raster, textureName)))
+            return false;
+        ScreenDrawState state;
+        im2dStateFor(rdram, flags, state);
+        if (!spriteStateJoins(state, textureName) || !ensureNativeFrame(rdram))
+            return false;
+        const ScreenVertex six[6] = {v[0], v[1], v[2], v[0], v[2], v[3]};
+        p3fes_native_present::drawScreenHalves(std::vector<ScreenVertex>(six, six + 6), kRwScreenWidth, kRwScreenHeight, std::move(textureName), state);
+        ++p3fes_native_panels::pairs().whole;
+        return true;
+    }
+
+    void drawIm2DTriangle(uint8_t *rdram, uint32_t verts, uint32_t count, uint32_t i0, uint32_t i1, uint32_t i2);
+    void im2dSprite(uint8_t *rdram, uint32_t verts)
+    {
+        if (im2dSpriteWhole(rdram, verts))
+            return;
+        drawIm2DTriangle(rdram, verts, 4u, 0u, 1u, 2u);
+        drawIm2DTriangle(rdram, verts, 4u, 0u, 2u, 3u);
+    }
+
     void p3fesSkyIm2DRenderTriangle(uint8_t *rdram, R5900Context *ctx, PS2Runtime *)
     {
         if (!ctx)
             return;
-        const uint32_t verts = reg32(ctx, 4u), count = reg32(ctx, 5u);
-        const uint32_t i0 = reg32(ctx, 6u), i1 = reg32(ctx, 7u), i2 = reg32(ctx, 8u);
+        drawIm2DTriangle(rdram, reg32(ctx, 4u), reg32(ctx, 5u), reg32(ctx, 6u), reg32(ctx, 7u), reg32(ctx, 8u));
+        nativeIm2DResult(ctx);
+    }
+
+    void drawIm2DTriangle(uint8_t *rdram, uint32_t verts, uint32_t count, uint32_t i0, uint32_t i1, uint32_t i2)
+    {
         if (!g_im2dDiagPrinted.exchange(true, std::memory_order_relaxed))
             std::fprintf(stderr, "[p3fes-native] first Im2D call: triangle vertices=%u textured=%u\n",
                          count, nativeIm2DTextured(rdram) ? 1u : 0u);
-        if (i0 <= 65535u && i1 <= 65535u && i2 <= 65535u)
-            drawNativeIm2DTriangles(rdram, verts, count,
-                                    {static_cast<uint16_t>(i0), static_cast<uint16_t>(i1), static_cast<uint16_t>(i2)});
-        nativeIm2DResult(ctx);
+        if (count == 4u && i0 == 0u && i2 == i1 + 1u && (i1 == 1u || i1 == 2u) && p3fes_native_panels::spritePairs() && im2dHalf(rdram, verts, i1, i2))
+            ;
+        else if (i0 <= 65535u && i1 <= 65535u && i2 <= 65535u)
+        {
+            const bool fast = im2dTriangleFast();
+            const std::array<uint16_t, 3> indices{uint16_t(i0), uint16_t(i1), uint16_t(i2)};
+            if (fast)
+                drawNativeIm2DTriangles(rdram, verts, count, indices, true);
+            else
+                drawNativeIm2DTriangles(rdram, verts, count, std::vector<uint16_t>(indices.begin(), indices.end()));
+        }
     }
 
     void p3fesSkyIm2DRenderPrimitive(uint8_t *rdram, R5900Context *ctx, PS2Runtime *)
@@ -6066,6 +7298,79 @@ namespace
         return original && original != hook && runtime.replaceFunction(address, hook);
     }
 
+    // Character cut-ins, see p3fes_rt2d.h. P3FES_NATIVE_RT2D=0 leaves them to the VU1 path, which shows nothing.
+    constexpr uint32_t kRxPipelineExecute = 0x004F2E70u;
+    PS2Runtime::RecompiledFunction g_originalPipelineExecute = nullptr;
+    unsigned long long g_rt2dShapes = 0u, g_rt2dRefused = 0u;
+
+    void p3fesRxPipelineExecute(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t pipeline = reg32(ctx, 4u);
+        const bool stroke = pipeline == p3fes_rt2d::word(rdram, p3fes_rt2d::kStrokePipeline);
+        if (ctx->pc != kRxPipelineExecute || pipeline == 0u || (!stroke && pipeline != p3fes_rt2d::word(rdram, p3fes_rt2d::kFillPipeline)))
+        {
+            g_originalPipelineExecute(rdram, ctx, runtime);
+            return;
+        }
+        static std::vector<p3fes_rt2d::Vertex> strip;
+        std::string textureName;
+        // Which step refuses a shape: 1 the strip, 2 its texture, 3 the frame. The log names the first shape of each kind.
+        int refused = 0;
+        if (!p3fes_rt2d::buildStrip(rdram, PS2_RAM_SIZE, stroke, kRwScreenWidth, kRwScreenHeight, strip) || strip.size() < 3u)
+            refused = 1;
+        else if (nativeIm2DTextured(rdram) && !prepareNativeIm2DTexture(rdram, textureName))
+            refused = 2;
+        else if (!ensureNativeFrame(rdram))
+            refused = 3;
+        if (refused == 0)
+        {
+            // The game sets an alpha test that never keeps a pixel back and turns depth off: painter's order.
+            ScreenDrawState state = nativeIm2DState(rdram);
+            state.alphaTest.enabled = false;
+            state.destinationAlphaTest = false;
+            state.depthTest = false;
+            state.depthWrite = false;
+            state.gouraudShading = true;
+            std::vector<ScreenVertex> triangles;
+            triangles.reserve(3u * (strip.size() - 2u));
+            const auto vertex = [](const p3fes_rt2d::Vertex &in) {
+                ScreenVertex out{};
+                out.x = in.x;
+                out.y = in.y;
+                out.u = in.u;
+                out.v = in.v;
+                out.color = {colorByte(in.color[0]), colorByte(in.color[1]), colorByte(in.color[2]), colorByte(in.color[3])};
+                return out;
+            };
+            for (size_t i = 0u; i + 2u < strip.size(); ++i)
+                for (size_t k = 0u; k < 3u; ++k)
+                    triangles.push_back(vertex(strip[i + k]));
+            p3fes_native_present::drawScreenTriangles(std::move(triangles), kRwScreenWidth, kRwScreenHeight, std::move(textureName), state);
+            if (g_rt2dShapes++ == 0u)
+                std::fprintf(stderr, "[p3fes-native] first cut-in shape: stroke=%d vertices=%u first=(%.1f,%.1f) rgba=%.0f,%.0f,%.0f,%.0f textured=%d\n", stroke ? 1 : 0,
+                             static_cast<unsigned>(strip.size()), strip[0].x, strip[0].y, strip[0].color[0], strip[0].color[1], strip[0].color[2],
+                             strip[0].color[3], nativeIm2DTextured(rdram) ? 1 : 0);
+        }
+        else
+        {
+            ++g_rt2dRefused;
+            static bool told[4] = {};
+            if (!told[refused])
+            {
+                told[refused] = true;
+                const auto w = [rdram](uint32_t address) { return p3fes_rt2d::word(rdram, address); };
+                uint32_t raster = 0u;
+                readGuest(rdram, kRwCurrentRaster, raster);
+                std::fprintf(stderr, "[p3fes-native] cut-in shape refused: step=%d stroke=%d brush=%08X first=%08X last=%08X count=%u repeated=%u matrix=%u metric=%08X,%08X inset=%08X raster=%08X\n",
+                             refused, stroke ? 1 : 0, w(p3fes_rt2d::kBrush), w(p3fes_rt2d::kFirst), w(p3fes_rt2d::kLast), w(p3fes_rt2d::kCount),
+                             w(p3fes_rt2d::kRepeated), w(p3fes_rt2d::kMatrixIndex), w(p3fes_rt2d::kMetric + 8u), w(p3fes_rt2d::kMetric + 12u),
+                             w(p3fes_rt2d::kInset), raster);
+            }
+        }
+        ctx->r[2] = _mm_cvtsi32_si128(static_cast<int32_t>(pipeline));
+        ctx->pc = reg32(ctx, 31u);
+    }
+
     void finishNativeFrame(PS2Runtime *runtime)
     {
         if (!g_nativeFrameActive)
@@ -6118,7 +7423,7 @@ namespace
             const char *value = std::getenv("P3FES_RESOURCE_DIAG");
             return value && *value == '1';
         }();
-        if (resourceDiag)
+        if (resourceDiag && g_ps2Measuring.load(std::memory_order_relaxed))
         {
             static auto previous = std::chrono::steady_clock::now();
             const auto now = std::chrono::steady_clock::now();
@@ -6192,12 +7497,16 @@ namespace
                     }
                     if (staticAtomicMode() != StaticMode::Off)
                     {
+                        std::fprintf(stderr, "[p3fes-skin-check] hits=%llu verified=%llu bad=%llu palettes=%llu different=%llu | bones taken over=%llu wrong=%llu | looked at used bones only=%llu in one go=%llu\n",
+                            (unsigned long long)g_skinChecks.hits, (unsigned long long)g_skinChecks.verified,
+                            (unsigned long long)g_skinChecks.bad, (unsigned long long)g_skinChecks.palettes,
+                            (unsigned long long)g_skinChecks.different, (unsigned long long)g_skinChecks.kept, (unsigned long long)g_skinChecks.keptWrong, (unsigned long long)g_skinChecks.quiet, (unsigned long long)g_skinChecks.quick);
                         const StaticStats &c = g_static;
                         const StaticStats &w = g_staticWindow;
                         std::fprintf(stderr,
-                            "[p3fes-static] mode=%s per frame: hit=%.1f first=%.1f failed=%.1f volatile=%.1f uncacheable=%.1f recorded=%.1f | "
+                            "[p3fes-static] mode=%s per frame: hit=%.1f (relit %.1f) first=%.1f failed=%.1f volatile=%.1f uncacheable=%.1f recorded=%.1f | "
                             "miss-why key=%llu raster=%llu deps=%llu prefix=%llu dirty=%llu rechecks=%llu | entries=%u avg-deps=%.0f | verified=%llu bad=%llu\n",
-                            staticAtomicMode() == StaticMode::Verify ? "verify" : "on", double(c.hits - w.hits) / frames,
+                            staticAtomicMode() == StaticMode::Verify ? "verify" : "on", double(c.hits - w.hits) / frames, double(c.relit - w.relit) / frames,
                             double(c.fullFirst - w.fullFirst) / frames, double(c.fullFailed - w.fullFailed) / frames,
                             double(c.fullVolatile - w.fullVolatile) / frames, double(c.uncacheable - w.uncacheable) / frames,
                             double(c.recorded - w.recorded) / frames, static_cast<unsigned long long>(c.whyMiss[1]),
@@ -6218,6 +7527,11 @@ namespace
                                          static_cast<unsigned long long>(c.sectionMiss[2]), static_cast<unsigned long long>(c.sectionMiss[3]),
                                          static_cast<unsigned long long>(c.sectionMiss[4]), static_cast<unsigned long long>(c.sectionMiss[5]));
                         g_staticWindow = g_static;
+                        for (int i = 0; i < 16; ++i)
+                            if (g_staticKeyMiss[i].count)
+                                std::fprintf(stderr, "[p3fes-static] stale-key word %d x%llu (atomic %08X) %08X -> %08X\n", i, static_cast<unsigned long long>(g_staticKeyMiss[i].count),
+                                             g_staticKeyMiss[i].atomic, g_staticKeyMiss[i].oldValue, g_staticKeyMiss[i].newValue);
+                        std::memset(g_staticKeyMiss, 0, sizeof(g_staticKeyMiss));
                         if (!g_staticMiss.empty())
                         {
                             std::vector<std::pair<uint32_t, StaticMissInfo>> top(g_staticMiss.begin(), g_staticMiss.end());
@@ -6231,6 +7545,13 @@ namespace
                         }
                     }
                 }
+                std::fprintf(stderr, "[p3fes-textures] decoded fast=%llu general=%llu\n", g_rasterFast, g_rasterGeneral);
+                std::fprintf(stderr, "[p3fes-textures] ahead of the first draw: made=%u used=%u rewritten=%u changed=%u unused=%u waiting KB=%u, %.1f ms in %u frames | no time in %u frames, locked=%u unreadable=%u\n",
+                             g_ahead.made, g_ahead.used, g_ahead.rewritten, g_ahead.changed, g_ahead.unused, g_ahead.bytes / 1024u, g_ahead.us / 1000.0, g_ahead.frames, g_ahead.late, g_ahead.locked, g_ahead.other);
+            if (g_aheadMeshes.made + g_aheadMeshes.late + g_aheadMeshes.other != 0u)
+                std::fprintf(stderr, "[p3fes-meshes] ahead of the first draw: made=%u used=%u changed=%u unused=%u waiting KB=%u, %.1f ms in %u frames | no time in %u frames, unreadable=%u\n",
+                             g_aheadMeshes.made, g_aheadMeshes.used, g_aheadMeshes.changed, g_aheadMeshes.unused, g_aheadMeshes.bytes / 1024u, g_aheadMeshes.us / 1000.0, g_aheadMeshes.frames, g_aheadMeshes.late,
+                             g_aheadMeshes.other);
                 std::fprintf(stderr, "[p3fes-textures] prepared=%llu live=%u fields=%llu\n",
                              static_cast<unsigned long long>(g_texturePrepares), static_cast<unsigned>(g_nativeRasterResources.size()),
                              static_cast<unsigned long long>(fields));
@@ -6239,6 +7560,29 @@ namespace
                 p3fes_native_camera::logCounters();
                 p3fes_native_rw_math::logCounters();
                 p3fes_native_hanim::logCounters();
+                p3fes_native_adx_decode::logCounters();
+                p3fes_native_user_data::logCounters();
+                p3fes_native_setup::logCounters();
+                p3fes_native_battle::logCounters();
+                p3fes_native_frames::logCounters();
+                p3fes_native_packets::logCounters();
+                p3fes_native_visibility::logCounters();
+                p3fes_native_draw_lists::logCounters();
+                p3fes_native_characters::logCounters();
+                p3fes_native_shadows::logCounters();
+                p3fes_native_rooms::logCounters();
+                p3fes_native_haze_life::logCounters();
+                p3fes_native_panels::logCounters();
+                p3fes_native_haze::logCounters();
+                p3fes_native_collision::logCounters();
+                p3fes_native_overlays::logCounters();
+                p3fes_native_loading::logCounters();
+                p3fes_native_streams::logCounters();
+                p3fes_native_outlines::logCounters();
+                p3fes_native_geometry::logCounters();
+                if (g_rt2dShapes + g_rt2dRefused != 0u)
+                    std::fprintf(stderr, "[p3fes-native] cut-in shapes=%llu refused=%llu\n", g_rt2dShapes, g_rt2dRefused);
+                p3fes_native_model_matrices::logCounters();
                 std::fprintf(stderr, "[p3fes-native-skin-palette] native=%llu fallback=%llu rejected=%llu\n",
                              static_cast<unsigned long long>(g_rwSkinPaletteNativeCount),
                              static_cast<unsigned long long>(g_rwSkinPaletteFallbackCount),
@@ -6840,7 +8184,12 @@ namespace
     {
 #if !defined(__ANDROID__)
         if (g_nativeEnabled.load(std::memory_order_relaxed))
+        {
             finishNativeFrame(runtime);
+            reportFirstUse();
+            prepareTexturesAhead(rdram);
+            prepareMeshesAhead(rdram);
+        }
 #endif
         // Keep the guest's flip/timing bookkeeping for now. Host presentation
         // is suppressed in native mode, so this is not a visual GS fallback.
@@ -7146,6 +8495,17 @@ namespace
         std::fprintf(stderr, "\n");
     }
 
+    // The panel of one party member in a fight (portrait, HP, SP). Its place in 16:9 used to be guessed from the pieces that
+    // touch each other, so the portraits jumped to the 4:3 edge whenever the navigator's message lay over them.
+    constexpr uint32_t kBattlePartyPanelDraw = 0x0022DF10u;
+    PS2Runtime::RecompiledFunction g_originalPartyPanelDraw = nullptr;
+    void p3fesPartyPanelDraw(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        p3fes_native_present::setPinnedRight(true);
+        g_originalPartyPanelDraw(rdram, ctx, runtime);
+        p3fes_native_present::setPinnedRight(false);
+    }
+
     void applyP3fesRenderWare(PS2Runtime &runtime)
     {
         const char *native = std::getenv("P3FES_NATIVE_RW");
@@ -7226,6 +8586,13 @@ namespace
         g_originalAtomicRender.store(original, std::memory_order_release);
         installProfFuncs(runtime);
         const bool replaced = runtime.replaceFunction(kRpAtomicRender, &p3fesAtomicDefaultRender);
+#if !defined(__ANDROID__)
+        p3fes_native_effects::setAtomicDrawer(&p3fesAtomicDefaultRender, [](uint8_t *rdram, uint32_t atomic, R5900Context *ctx, PS2Runtime *runtime) {
+            if (!g_nativeEnabled.load(std::memory_order_relaxed) || g_diagEnabled.load(std::memory_order_relaxed))
+                return false;
+            return atomic == 0u || drawNativeAtomic(rdram, atomic, ctx, runtime);
+        });
+#endif
         if (diagEnabled)
             std::fprintf(stderr, "[p3fes-rw] RpAtomicRender hook %s at 0x%08X\n",
                          replaced ? "installed" : "failed", kRpAtomicRender);
@@ -7233,7 +8600,30 @@ namespace
 #if !defined(__ANDROID__)
         if (nativeEnabled)
         {
-            const bool rasterLifecycle = p3fes_native_rasters::install(runtime, &retireNativeRaster);
+            const bool rasterLifecycle = p3fes_native_rasters::install(runtime, &retireNativeRaster, &p3fes_hd_textures::rasterMade);
+            p3fes_hd_textures::setDecoder(&decodeRasterAhead);
+            // P3FES_MESH_RETIRE=0: keep the first mesh decoded at an address for ever (the previous behaviour).
+            const char *meshRetireOption = std::getenv("P3FES_MESH_RETIRE");
+            bool meshRetire = false;
+            if (!meshRetireOption || *meshRetireOption != '0')
+            {
+                const PS2Runtime::RecompiledFunction destroy = runtime.lookupFunction(kRpGeometryDestroy);
+                if (destroy && destroy != &p3fesGeometryDestroy)
+                {
+                    g_originalGeometryDestroy.store(destroy, std::memory_order_release);
+                    meshRetire = runtime.replaceFunction(kRpGeometryDestroy, &p3fesGeometryDestroy);
+                }
+                const char *aheadOption = std::getenv("P3FES_MESHES_AHEAD");
+                const PS2Runtime::RecompiledFunction set = runtime.lookupFunction(kRpAtomicSetGeometry);
+                if (meshRetire && (!aheadOption || *aheadOption != '0') && set && set != &p3fesAtomicSetGeometry)
+                {
+                    g_originalAtomicSetGeometry.store(set, std::memory_order_release);
+                    runtime.replaceFunction(kRpAtomicSetGeometry, &p3fesAtomicSetGeometry);
+                }
+                else
+                    meshRetire = destroy != nullptr;
+            }
+            std::fprintf(stderr, "[p3fes-native] geometry destroy hook=%u\n", meshRetire ? 1u : 0u);
             p3fes_native_texture_access::resetCounters();
             const bool textureAccess = p3fes_native_texture_access::install(runtime, &prepareNativeRasterTexture);
             const char *nativeCameraOption = std::getenv("P3FES_NATIVE_CAMERA");
@@ -7250,12 +8640,48 @@ namespace
             p3fes_native_rw_math::resetCounters();
             const bool rwMath = p3fes_native_rw_math::install(runtime, !rwMathOption || *rwMathOption != '0');
             std::fprintf(stderr, "[p3fes-native] native RW math hooks=%u\n", rwMath ? 1u : 0u);
+            p3fes_native_model_matrices::resetCounters();
+            const bool modelMatrices = p3fes_native_model_matrices::install(runtime);
+            const bool adxDecode = p3fes_native_adx_decode::install(runtime);
+            p3fes_native_user_data::install(runtime);
+            p3fes_native_setup::install(runtime);
+            p3fes_native_battle::install(runtime);
+            p3fes_native_frames::install(runtime);
+            p3fes_native_packets::install(runtime);
+            p3fes_native_visibility::install(runtime);
+            p3fes_native_draw_lists::install(runtime);
+            p3fes_double_math::install(runtime);
+            p3fes_native_characters::install(runtime);
+            p3fes_native_shadows::install(runtime);
+            p3fes_native_rooms::install(runtime);
+            p3fes_native_floors::install(runtime);
+            p3fes_native_streams::install(runtime);
+            p3fes_native_outlines::install(runtime);
+            p3fes_native_geometry::install(runtime);
+            p3fes_native_haze_life::install(runtime);
+            p3fes_native_shapes::install(runtime);
+            p3fes_native_glyphs::install(runtime);
+            p3fes_native_panels::setSpriteDraw(&im2dSprite);
+            p3fes_native_panels::install(runtime);
+            if (const char *v = std::getenv("P3FES_QUICK_PALETTES"))
+                g_quickPalettes = *v != '0';
+            if (const char *v = std::getenv("P3FES_STATIC_RULES"))
+                g_staticRules = *v != '0';
+            p3fes_native_collision::install(runtime);
+            p3fes_native_loading::install(runtime);
+            std::fprintf(stderr, "[p3fes-native] native model matrices hook=%u, ADX decoder hook=%u\n", modelMatrices ? 1u : 0u,
+                         adxDecode ? 1u : 0u);
             p3fes_native_hanim::resetCounters();
             const bool nativeHanim = p3fes_native_hanim::install(runtime, !rwMathOption || *rwMathOption != '0');
             std::fprintf(stderr, "[p3fes-native] native HAnim hooks=%u\n", nativeHanim ? 1u : 0u);
             p3fes_native_frame_cuts::install(runtime);
             p3fes_native_ymisc::install(runtime);
+            p3fes_party_control::install(runtime);
             p3fes_debug_warp::install(runtime);
+            p3fes_config_menu::install(runtime);
+            g_originalPartyPanelDraw = runtime.lookupFunction(kBattlePartyPanelDraw);
+            const bool partyPanels = g_originalPartyPanelDraw && runtime.replaceFunction(kBattlePartyPanelDraw, &p3fesPartyPanelDraw);
+            std::fprintf(stderr, "[p3fes-native] party panels keep to the right edge=%u\n", partyPanels ? 1u : 0u);
 #if defined(PLATFORM_VITA)
             const char *nativeBgmOption = std::getenv("P3FES_NATIVE_BGM");
             p3fes_native_bgm_hooks::resetCounters();
@@ -7282,6 +8708,15 @@ namespace
                                      installNativeOnlyHook(runtime, kPtankAtomicRender + 0x6Cu, &p3fesPtankAtomicRender);
             if (ptankHook && !ptankResume)
                 std::fprintf(stderr, "[p3fes-native] PTank resume entries not installed\n");
+            if (const char *option = std::getenv("P3FES_NATIVE_RT2D"); !option || *option != '0')
+            {
+                const auto execute = runtime.lookupFunction(kRxPipelineExecute);
+                if (execute && execute != &p3fesRxPipelineExecute)
+                {
+                    g_originalPipelineExecute = execute;
+                    runtime.replaceFunction(kRxPipelineExecute, &p3fesRxPipelineExecute);
+                }
+            }
             const bool im3dTransform = installNativeOnlyHook(runtime, kRwIm3DTransform, &p3fesRwIm3DTransform);
             const bool im3dEnd = installNativeOnlyHook(runtime, kRwIm3DEnd, &p3fesRwIm3DEnd);
             const bool im3dIndexed = installNativeOnlyHook(runtime, kRwIm3DRenderIndexedPrimitive, &p3fesRwIm3DRenderIndexedPrimitive);
@@ -7336,8 +8771,18 @@ namespace
             }
             const bool im2dPrim = installNativeOnlyHook(runtime, kSkyIm2DRenderPrimitive, &p3fesSkyIm2DRenderPrimitive);
             if (im2dPrim)
+                p3fes_native_overlays::install(runtime, [] {
+                    return g_nativeFrameActive && !g_targetRaster && !g_gsColorMasked &&
+                           !p3fes_native_camera::inTextureCamera() && !g_diagEnabled.load(std::memory_order_relaxed);
+                }, [](uint8_t *ram, std::vector<ScreenVertex> &&vertices) {
+                    ensureNativeFrame(ram);
+                    submitIm2DTriangles(std::move(vertices), {}, nativeIm2DState(ram));
+                });
+            if (im2dPrim)
                 p3fes_native_ui::g_sinks.im2dQuad = &im2dQuadSink;
             const bool im2dIndexed = installNativeOnlyHook(runtime, kSkyIm2DRenderIndexedPrimitive, &p3fesSkyIm2DRenderIndexedPrimitive);
+            if (im2dIndexed)
+                p3fes_native_haze::install(runtime, {&hazePrepare, &hazeSubmit});
             // Strict native mode: never let the host GS consumer paint an
             // interlaced fallback over the HLE framebuffer, even before the
             // first supported 3-D atomic appears.
@@ -7364,6 +8809,31 @@ PS2_REGISTER_GAME_OVERRIDE("p3fes-renderware",
                            0x00100008u,
                            0x9B2AF129u,
                            applyP3fesRenderWare)
+
+namespace p3fes_renderware_live
+{
+    // Called on the game thread, between draws.
+    void setStageTimes(bool on)
+    {
+        g_hookTimes = {};
+        hookTimeMode() = on ? 1 : 0;
+    }
+    void setQuickPalettes(bool on) { g_quickPalettes = on; }
+    void setStaticRules(bool on)
+    {
+        g_staticRules = on;
+        for (StaticAtomicEntry *entry : g_staticTable) // no part waits for something the other mode did
+            if (entry && entry->state == kStaticVolatile)
+            {
+                entry->state = kStaticSeen;
+                entry->fails = 0u;
+            }
+    }
+    void setSkinPaths(bool on)
+    {
+        skinOptions().cache = skinOptions().optimize = on;
+    }
+}
 
 namespace ps2_game_overrides
 {

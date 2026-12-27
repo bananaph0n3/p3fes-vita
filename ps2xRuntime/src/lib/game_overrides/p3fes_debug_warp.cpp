@@ -1,20 +1,83 @@
 #include "p3fes_debug_warp.h"
+#include "p3fes_party_control.h"
+#include "p3fes_debug_skills.h"
+#include "p3fes_native_frame_cuts.h"
+#include "p3fes_native_model_matrices.h"
+#include "p3fes_native_frames.h"
+#include "p3fes_native_packets.h"
+#include "p3fes_native_present.h"
+#include "p3fes_native_user_data.h"
+#include "p3fes_native_visibility.h"
+#include "p3fes_hd_textures.h"
+#include "p3fes_native_fnprof.h"
+#include "p3fes_native_draw_lists.h"
+#include "p3fes_native_haze.h"
+#include "p3fes_native_characters.h"
+#include "p3fes_native_shadows.h"
+#include "p3fes_native_rooms.h"
+#include "p3fes_native_haze_life.h"
+#include "p3fes_native_panels.h"
+#include "p3fes_self_compare.h"
+#include "p3fes_story_bot.h"
+#include "p3fes_call_trace.h"
+#include "p3fes_test_menu.h"
 
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
 #include "runtime/ps2_memory.h"
 
+#if defined(__vita__)
+#include "ps2_game_rounding.h"
+#include <psp2/appmgr.h>
+#include <psp2/kernel/threadmgr.h>
+#endif
+
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cmath>
 #include <cstring>
+#include <iterator>
+#include <mutex>
+#include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
 // Every address below was read from the recompiled functions in ps2xRuntime/src/runner (the comments there name
 // the MIPS instructions); see the notes at the end of this file for the scene-system facts they rest on.
+extern std::atomic<bool> g_ps2Measuring; // ps2_runtime.cpp
+void ps2SetMeasuring(bool on);
+std::atomic<bool> g_ps2SwizzleTextures{true};
+std::atomic<int> g_ps2MeshGlCache{-1};
+std::atomic<bool> g_ps2GpuMeshes{true}; // light, bones and reflections by the GPU (native_renderer/renderer_vitagl.cpp, drawOnGpu)
+std::atomic<bool> g_ps2CompactTextures{true}; // pictures with palettes stay as they are (p3fes_renderware.cpp, compactTexture)
+std::atomic<bool> g_ps2MeshPhases{false}; // times of the parts of a mesh draw ([native-mesh-phase])
+std::atomic<bool> g_ps2SolidParts{true}; // solid things are drawn as solid (native_renderer/renderer_vitagl.cpp, solidPart)
+bool ps2PadPress(const char *name, int milliseconds); // ps2_pad.cpp
+void ps2PadAutoCross(int seconds);
+void ps2PadBot(uint32_t buttons);
+extern std::atomic<unsigned> g_ps2CardWrites; // sio2.cpp
+void ps2FlushMemoryCards();                   // sio2.cpp
+void ps2SetTurbo(int times); // EeScheduler.cpp
+#if defined(PLATFORM_VITA)
+extern "C" void ps2x_vita_pace_ab(int on); // raylib_vita.cpp
+void ps2xVitaBotLog(int day);              // ps2_vita_runtime.cpp
+#endif
+
+namespace p3fes_renderware_live
+{
+    void setSkinPaths(bool on); // p3fes_renderware.cpp
+    void setStaticRules(bool on);
+    void setQuickPalettes(bool on);
+    void setStageTimes(bool on);
+}
+
+void ps2xReportGuestHeap(const uint8_t *ram, bool list); // ps2_runtime.cpp
+
 namespace p3fes_debug_warp
 {
     namespace
@@ -31,11 +94,23 @@ namespace p3fes_debug_warp
         constexpr uint32_t kDatSetFlag = 0x0016F1F0u;      // datSetFlag(flag, value)
         constexpr uint32_t kSaveStartCmd = 0x001885A0u;    // script command: starts the save UI task (y_misc_00420340(0,1))
         constexpr uint32_t kSaveWaitCmd = 0x001885F0u;     // script command: 1 once that task has ended (state 3)
+        constexpr uint32_t kDatDay = 0x0083679Cu;          // days since April 5, s16 (datGetDaysSinceApr5)
+        constexpr uint32_t kDatTime = 0x0083679Eu;         // time of day, u8 (datGetTime / datSetTime)
         constexpr uint32_t kFlagNoCamp = 0x171u;           // set by the game's opening; blocks TRIANGLE (command menu) at 0x1C8AE4
         constexpr uint32_t kDatGetUnit = 0x0016CD60u;      // datGetUnit(pc id): protagonist (id 1) = 0x836224, others 0x834014 + (id-2)*0x364
+        constexpr uint32_t kDatGetLevel = 0x0016C470u;     // datGetLevel(pc id)
         constexpr uint32_t kDatCalcSetHp = 0x002FFD90u;    // datCalcSetHp(unit, hp): stores the u16 at unit+8 (clamps to 999)
         constexpr uint32_t kDatCalcGetMaxHp = 0x002FFDF0u; // datCalcGetMaxHp(unit)
+        constexpr uint32_t kDatCalcSetSp = 0x002FFDC0u;    // datCalcSetSp(unit, sp): stores the u16 at unit+0xA (clamps to 999)
+        constexpr uint32_t kActionReady = 0x0028DBF0u;     // btlActionUpdateStateReady(action)
+        constexpr uint32_t kSkillCandidates = 0x002BFF60u; // (action, list, skill id, 0): who the skill can be aimed at
+        constexpr uint32_t kDatCalcAddHp = 0x00300410u;    // (unit, signed change): battle damage and healing, sets the u16 at unit+8
+        constexpr uint32_t kDatPersonaAdd = 0x00174E70u;   // (persona id 1..255): fills a free slot of the stock, returns it or 0
+        constexpr uint32_t kDatPersonaEquip = 0x00175200u; // (slot): equips an occupied slot, returns 1
+        constexpr uint32_t kPersonaStock = 0x00836BACu;    // 12 slots of 0x34 bytes: +0 flags (1 = in use), +2 id, +4 level, +0xC eight skills
         constexpr uint32_t kProtagonistUnit = 0x00836224u; // datGetUnit(1); current HP = u16 at +8
+        constexpr uint32_t kDatSetPartyId = 0x0016E990u;   // (slot, pc id): the active party, u16 each at kPartyIds
+        constexpr uint32_t kPartyIds = 0x0083A6E0u;        // btlScrCmd_CALL_BATTLE takes slots 0 to 2, 0 = nobody
         constexpr uint32_t kFlagBits = 0x0083A21Cu;        // datGetFlag 0x16F190: bit n of a u32 array here
 
         constexpr uint32_t kSeqField = 2u;    // K_Seq 0x1B77B0 / 0x1B7850 / 0x1B78A0
@@ -46,10 +121,15 @@ namespace p3fes_debug_warp
         GuestFunction g_paraOriginal = nullptr;
         GuestFunction g_updateOriginal = nullptr;
         GuestFunction g_fieldCreateOriginal = nullptr;
+        GuestFunction g_addHpOriginal = nullptr;
+        GuestFunction g_readyOriginal = nullptr;
+        p3fes_debug_skills::State g_skills;
 
         struct Config
         {
             bool log = false;
+            bool live = false;  // the test menu can be used, see p3fes_test_menu::allowed
+            bool files = false; // P3FES_WARP_LIVE: requests from warp.req too
             bool field = false;
             uint32_t fieldWords[5] = {0u, 0u, 0u, 0u, 0u};
             bool tartarus = false;
@@ -69,6 +149,10 @@ namespace p3fes_debug_warp
             uint32_t save = 0u;                                  // P3FES_WARP_SAVE (number of save UIs to open)
             bool hpSet = false;                                  // P3FES_WARP_HP
             uint32_t hp = 0u;
+            bool spSet = false;                                  // live request `sp`
+            bool party = false;                                  // live request `party`: hp and sp hold for its members too
+            uint32_t sp = 0u;
+            bool foeHp = false;                                  // live request `foehp`: enemies lose no HP
         } g_cfg;
 
         bool g_fieldSeen = false;
@@ -216,6 +300,29 @@ namespace p3fes_debug_warp
             return true;
         }
 
+        // Ends every task of this name with the game's own function.
+        void removeTasks(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, const char *name)
+        {
+            constexpr uint32_t kTaskEnd = 0x00195020u; // kwln: (task), the exit of a fight (0x27CAA0) ends the fight's task with it
+            const uint32_t gp = getRegU32(ctx, 28);
+            for (uint32_t head : {gp - 0x4C8Cu, gp - 0x4C80u, gp - 0x4C74u})
+            {
+                uint32_t task = r32(rdram, head);
+                for (int n = 0; task != 0u && n < 96; ++n)
+                {
+                    const uint32_t following = r32(rdram, task + 0x40u);
+                    const uint32_t state = r32(rdram, task + 0x1Cu) & 0xFu;
+                    if ((state == 1u || state == 2u) && std::strncmp(reinterpret_cast<const char *>(rdram + (task & PS2_RAM_MASK)), name, 24u) == 0)
+                    {
+                        uint32_t v0 = 0u;
+                        const bool ok = callGuest(runtime->lookupFunction(kTaskEnd), rdram, ctx, runtime, task, 0u, 0u, 0u, v0);
+                        std::fprintf(stderr, "[p3fes-warp] task %s at %08X ended%s\n", name, task, ok ? "" : " (DID NOT RETURN)");
+                    }
+                    task = following;
+                }
+            }
+        }
+
         // Scratch parameter block lives just under the caller's stack, above the callee frames callGuest creates.
         uint32_t scratchParams(R5900Context *ctx)
         {
@@ -253,10 +360,1038 @@ namespace p3fes_debug_warp
                          g_cfg.fieldWords[1], g_cfg.fieldWords[2], ok ? "issued" : "DID NOT RETURN (unwound)");
         }
 
+        uint32_t r16(const uint8_t *rdram, uint32_t address)
+        {
+            uint16_t value;
+            std::memcpy(&value, rdram + address, sizeof(value));
+            return value;
+        }
+
+        uint32_t partyUnit(uint32_t id) // datGetUnit for the characters 2 to 10
+        {
+            return 0x00834014u + (id - 2u) * 0x364u;
+        }
+
+        // Outside a field (in a battle) only requests that change no scene, party or stock are taken, unless a line says `now`.
+        bool needsNoField(const char *text)
+        {
+            const std::string lines = "\n" + std::string(text);
+            if (lines.find("\nnow") != std::string::npos)
+                return true;
+            for (const char *kind : {"\nfield", "\nscene", "\ntartarus", "\nbattle", "\ntime", "\npersona", "\nparty", "\nequip", "\nwear"})
+                if (lines.find(kind) != std::string::npos)
+                    return false;
+            return true;
+        }
+
+        uint32_t stockSlot(const uint8_t *rdram, uint32_t personaId) // 12: not in the stock
+        {
+            uint32_t slot = 0u;
+            while (slot < 12u && ((r32(rdram, kPersonaStock + slot * 0x34u) & 1u) == 0u || r32(rdram, kPersonaStock + slot * 0x34u) >> 16u != personaId))
+                ++slot;
+            return slot;
+        }
+
+        p3fes_story_bot::Bot g_bot; // live request `bot`
+
+        // The story bot on the console (test menu; P3FES_BOT_SESSION is set by ps2xVitaConfigure for one start): loads the save
+        // on its own memory card, plays on, and starts the game again from the last save when nothing goes on for minutes.
+        const char *const kBotFolder =
+#if defined(PLATFORM_VITA)
+            "ux0:data/p3fes/bot/";
+#else
+            "bot/";
+#endif
+        bool botSession() // not a global: those are made before ps2xVitaConfigure runs
+        {
+            static const bool on = [] { const char *v = std::getenv("P3FES_BOT_SESSION"); return v && *v == '1'; }();
+            return on;
+        }
+        std::atomic<uint32_t> g_menuFrames{0u};
+        std::atomic<int> g_botDay{-1}, g_botTime{-1};
+        std::atomic<bool> g_botStuck{false};
+        bool copyFile(const std::string &from, const std::string &to)
+        {
+            FILE *in = std::fopen(from.c_str(), "rb");
+            FILE *out = in ? std::fopen(to.c_str(), "wb") : nullptr;
+            bool ok = out != nullptr;
+            std::vector<char> part(ok ? 256u * 1024u : 0u);
+            for (size_t size; ok && (size = std::fread(part.data(), 1u, part.size(), in)) != 0u;)
+                ok = std::fwrite(part.data(), 1u, size, out) == size;
+            if (in)
+                std::fclose(in);
+            if (out)
+                ok = std::fclose(out) == 0 && ok;
+            return ok;
+        }
+        // Special places (`session 2`): the bot plays a list of saves, each from just before a night or trip that has places of
+        // its own, until the day after it. stops/list.txt has a line for each: file name, that day, 1 to try everything there,
+        // and what it is. stop.txt has the number of the one it is at (0 the first), Stop.ps2 is the memory card.
+        struct Stop
+        {
+            std::string card, name;
+            int until = 0;
+            bool explore = false;
+        };
+        std::vector<Stop> botStops()
+        {
+            std::vector<Stop> stops;
+            if (FILE *file = std::fopen((std::string(kBotFolder) + "stops/list.txt").c_str(), "r"))
+            {
+                char line[200], card[64], name[96];
+                for (int until, explore; std::fgets(line, sizeof(line), file);)
+                    if (name[0] = '\0'; std::sscanf(line, "%63s %d %d %95[^\r\n]", card, &until, &explore, name) >= 3)
+                        stops.push_back({card, name, until, explore != 0});
+                std::fclose(file);
+            }
+            return stops;
+        }
+        int botStop() // -1: none
+        {
+            int at = -1;
+            if (FILE *file = std::fopen((std::string(kBotFolder) + "stop.txt").c_str(), "r"))
+            {
+                if (std::fscanf(file, "%d", &at) != 1)
+                    at = -1;
+                std::fclose(file);
+            }
+            return at;
+        }
+        bool botAtStops() // this start is for the list
+        {
+            static const bool on = [] { const char *v = std::getenv("P3FES_BOT_STOPS"); return v && *v == '1'; }();
+            return on;
+        }
+        bool startAgain(int bot) // ends this game. Only comes back when that is not possible. 0: no bot, 1: the story, 2: the list
+        {
+            const bool withBot = bot != 0;
+            const std::string folder = kBotFolder, card = folder + (bot == 2 ? "Stop.ps2" : "Mcd001.ps2");
+            if (withBot)
+            {
+                if (FILE *file = std::fopen(card.c_str(), "rb"))
+                    std::fclose(file);
+                else if (!copyFile(folder + "first.ps2", card))
+                    return false;
+                FILE *file = std::fopen((folder + "start.txt").c_str(), "w");
+                if (!file)
+                    return false;
+                std::fprintf(file, "%d\n", bot);
+                std::fclose(file);
+            }
+            std::fprintf(stderr, "[p3fes-warp] starts the game again%s\n", withBot ? " with the story bot" : "");
+            ps2FlushMemoryCards();
+            std::fflush(stdout);
+            std::fflush(stderr);
+#if defined(PLATFORM_VITA)
+            return sceAppMgrLoadExec("app0:eboot.bin", nullptr, nullptr) >= 0;
+#else
+            return false;
+#endif
+        }
+        bool beginStop(int at)
+        {
+            const std::vector<Stop> stops = botStops();
+            const std::string folder = kBotFolder;
+            ps2FlushMemoryCards(); // nothing of the old card may come after the copy
+            std::remove((folder + "tries.txt").c_str());
+            if (at < 0 || at >= static_cast<int>(stops.size()))
+            {
+                std::fprintf(stderr, "[bot] the list is done\n");
+                std::remove((folder + "stop.txt").c_str());
+                return !stops.empty() && botAtStops() && startAgain(0);
+            }
+            if (!copyFile(folder + "stops/" + stops[at].card, folder + "Stop.ps2"))
+                return false;
+            if (FILE *file = std::fopen((folder + "stop.txt").c_str(), "w"))
+            {
+                std::fprintf(file, "%d\n", at);
+                std::fclose(file);
+            }
+            std::fprintf(stderr, "[bot] next place %d of %u: %s\n", at + 1, static_cast<unsigned>(stops.size()), stops[at].name.c_str());
+            return startAgain(2);
+        }
+        // At most three times from the same day: after that it waits for somebody, or goes on to the next save of the list.
+        bool botStartAgain(int day, const char *why)
+        {
+            const std::string path = std::string(kBotFolder) + "tries.txt";
+            int before = -1, tries = 0;
+            if (FILE *file = std::fopen(path.c_str(), "r"))
+            {
+                if (std::fscanf(file, "%d %d", &before, &tries) != 2)
+                    before = -1;
+                std::fclose(file);
+            }
+            tries = before == day ? tries + 1 : 1;
+            std::fprintf(stderr, "[bot] %s on day %d, try %d\n", why, day, tries);
+            if (tries > 3)
+                return botAtStops() && beginStop(botStop() + 1);
+            if (FILE *file = std::fopen(path.c_str(), "w"))
+            {
+                std::fprintf(file, "%d %d\n", day, tries);
+                std::fclose(file);
+            }
+            return startAgain(botAtStops() ? 2 : 1);
+        }
+        int g_stopUntil = 0;                      // the save of the list is done on this day
+        int g_placeMajor = -1, g_placeMinor = -1; // the last field, or the last story scene
+        int g_timeBefore = -1;    // the time of day to go back to after a story scene
+        bool g_sceneRuns = false; // a story scene the user chose: the game has no place to go to after it
+        bool g_skin = true; // live request `skin`
+        bool g_new = true;   // live request `new`
+        p3fes_self_compare::Compare g_compare; // live request `compare`
+        int g_profileFrames = 0;               // after it: every function on its own, for this many frames
+
+        bool g_pace = [] { const char *v = std::getenv("SOTC_PACE110"); return !(v && *v == '0'); }(); // live request `pace`
+        void setPace(bool on)
+        {
+            g_pace = on;
+#if defined(PLATFORM_VITA)
+            ps2x_vita_pace_ab(on ? 1 : 0);
+#endif
+            std::fprintf(stderr, "[p3fes-warp] pictures shown %s\n", on ? "as far apart as their game frames began" : "as soon as they are ready");
+        }
+        void setNew(bool on)
+        {
+            g_new = on;
+            p3fes_native_packets::setEnabled(on);
+            p3fes_native_visibility::setEnabled(on);
+            p3fes_native_draw_lists::setEnabled(on);
+            p3fes_native_haze::setEnabled(on);
+            p3fes_native_characters::setEnabled(on);
+            p3fes_native_shadows::setEnabled(on);
+            p3fes_native_rooms::setEnabled(on);
+            p3fes_native_haze_life::setEnabled(on);
+            p3fes_native_panels::setEnabled(on);
+            p3fes_renderware_live::setStaticRules(on);
+            p3fes_renderware_live::setQuickPalettes(on);
+            p3fes_native_frames::setQuickTrees(on);
+            p3fes_native_frames::setQuickDirty(on);
+            p3fes_native_model_matrices::setQuick(on);
+            p3fes_native_frames::setEnabled(on);
+        }
+
+        void setSkin(bool on)
+        {
+            g_skin = on;
+            p3fes_renderware_live::setSkinPaths(on);
+        }
+
+        void startProfile(PS2Runtime *runtime)
+        {
+            g_profileFrames = 1000;
+            p3fes_native_fnprof::start(*runtime);
+            p3fes_renderware_live::setStageTimes(true);
+            p3fes_test_menu::setNotice("measuring every function");
+        }
+
+        uint64_t gameThreadRan() // microseconds
+        {
+#if defined(__vita__)
+            SceKernelThreadInfo info{};
+            info.size = sizeof(info);
+            if (sceKernelGetThreadInfo(sceKernelGetThreadId(), &info) >= 0)
+                return info.runClocks;
+#endif
+            return 0u;
+        }
+
+        // The spots of the loaded place where the player can do something: first the areas on the floor (doors, counters,
+        // things to look at; units of kind 13 with the corners of the area at +0x11C, 12 bytes each), then the people
+        // (kind 3, model at +0x128). The game itself decides what a spot does and when it is there.
+        struct Spot
+        {
+            bool person = false, shadow = false;
+            uint32_t id = 0u;
+            float x = 0.0f, y = 0.0f, z = 0.0f; // where the player stands
+            float dx = 0.0f, dz = 1.0f;         // and looks
+        };
+        constexpr uint32_t kHeroModel = 0x008717F0u; // matrix at its start: right, up, front, position (16 bytes each)
+        int g_useSpot = -1, g_useFrames = 0;
+        bool g_useLeave = false; // out of an area that starts again and again: stands there for some frames whatever starts
+        float rf32(const uint8_t *rdram, uint32_t address)
+        {
+            const uint32_t bits = r32(rdram, address);
+            float f;
+            std::memcpy(&f, &bits, 4u);
+            return f;
+        }
+        void wf32(uint8_t *rdram, uint32_t address, float f)
+        {
+            uint32_t bits;
+            std::memcpy(&bits, &f, 4u);
+            w32(rdram, address, bits);
+        }
+        std::vector<Spot> spotsOf(const uint8_t *rdram, uint32_t gp)
+        {
+            std::vector<Spot> spots;
+            const uint32_t field = r32(rdram, gp - 0x57B0u);
+            const uint32_t heads = field != 0u ? r32(rdram, field + 8u) : 0u;
+            if (heads == 0u)
+                return spots;
+            for (uint32_t unit = r32(rdram, heads + 13u * 4u); unit != 0u && spots.size() < 200u; unit = r32(rdram, unit + 0xF8u))
+            {
+                Spot s;
+                s.id = r32(rdram, unit) & 0xFFFFu;
+                // A leftover of the developers in the hall of Tartarus asks in Japanese whether to set the flags of the game.
+                if (g_placeMajor == 32 && g_placeMinor == 2 && (s.id & 0x3FFu) == 7u)
+                    continue;
+                for (uint32_t c = 0u; c < 4u; ++c)
+                {
+                    s.x += 0.25f * rf32(rdram, unit + 0x11Cu + c * 12u);
+                    s.z += 0.25f * rf32(rdram, unit + 0x124u + c * 12u);
+                }
+                s.y = rf32(rdram, unit + 0x120u);
+                // Word 8 of the area's row: what the player has to look at (within 60 degrees) before cross counts. 0: the
+                // middle at +0x104, 1 to 4: the middle of the edge between two of the corners (0x1C9E74).
+                if (const uint32_t row = s.id & 0x3FFu; row < r32(rdram, 0x00869F60u + 0x1144u))
+                {
+                    // An area without a script or a goal, that starts by itself: used, it leads to the place 0,0 (a dark screen for
+                    // ever at 35,1). They lie where nobody can walk.
+                    const uint32_t at = r32(rdram, 0x00869F60u + 0x1148u) + row * 44u;
+                    if (r32(rdram, at + 12u) == 0u && r32(rdram, at + 16u) == 0xFFFFu && r32(rdram, at + 20u) == 0u)
+                        continue;
+                    static constexpr uint32_t kEdges[5][2] = {{0x104u, 0x104u}, {0x11Cu, 0x128u}, {0x11Cu, 0x134u}, {0x134u, 0x140u}, {0x128u, 0x140u}};
+                    const uint32_t edge = r32(rdram, r32(rdram, 0x00869F60u + 0x1148u) + row * 44u + 32u);
+                    const uint32_t *corners = kEdges[edge < 5u ? edge : 0u];
+                    const float fx = 0.5f * (rf32(rdram, unit + corners[0]) + rf32(rdram, unit + corners[1])) - s.x;
+                    const float fz = 0.5f * (rf32(rdram, unit + corners[0] + 8u) + rf32(rdram, unit + corners[1] + 8u)) - s.z;
+                    if (const float length = std::sqrt(fx * fx + fz * fz); length > 1.0f && length < 5000.0f)
+                    {
+                        s.dx = fx / length;
+                        s.dz = fz / length;
+                    }
+                }
+                spots.push_back(s);
+            }
+            uint32_t people = 0u;
+            for (uint32_t unit = r32(rdram, heads + 3u * 4u); unit != 0u && ++people < 100u; unit = r32(rdram, unit + 0xF8u))
+            {
+                const uint32_t model = r32(rdram, unit + 0x128u);
+                if (model == 0u)
+                    continue;
+                Spot s;
+                s.person = true;
+                s.id = r32(rdram, unit) & 0xFFFFu;
+                const float fx = rf32(rdram, model + 0x20u), fz = rf32(rdram, model + 0x28u); // in front of the person, face to face
+                const float length = std::sqrt(fx * fx + fz * fz);
+                const float nx = length > 0.01f ? fx / length : 0.0f, nz = length > 0.01f ? fz / length : 1.0f;
+                s.x = rf32(rdram, model + 0x30u) + 90.0f * nx;
+                s.y = rf32(rdram, model + 0x34u);
+                s.z = rf32(rdram, model + 0x38u) + 90.0f * nz;
+                s.dx = -nx;
+                s.dz = -nz;
+                spots.push_back(s);
+            }
+            if (r32(rdram, gp - 0x4A88u) != 0u && g_placeMajor != 32) // a floor of Tartarus (32 is the entrance hall)
+            {
+                // Shadows are units of kind 1 like the party, from number 100 on; chests and the like kind 10 with the numbers
+                // counted down from 1023 (model +0x104). Shadows first, then those, the ways out last.
+                std::vector<Spot> first;
+                const auto beside = [&](uint32_t model, uint32_t id, bool shadow) {
+                    Spot s;
+                    s.person = true;
+                    s.shadow = shadow;
+                    s.id = id;
+                    s.x = rf32(rdram, model + 0x30u);
+                    s.y = rf32(rdram, model + 0x34u);
+                    s.z = rf32(rdram, model + 0x38u) - 90.0f; // looks along +z
+                    first.push_back(s);
+                };
+                uint32_t n = 0u;
+                for (uint32_t unit = r32(rdram, heads + 1u * 4u); unit != 0u && ++n < 60u; unit = r32(rdram, unit + 0xF8u))
+                    if (const uint32_t id = r32(rdram, unit) & 0xFFFFu, model = r32(rdram, unit + 0x128u); (id & 0x3FFu) >= 100u && model != 0u)
+                        beside(model, id, true);
+                n = 0u;
+                for (uint32_t unit = r32(rdram, heads + 10u * 4u); unit != 0u && ++n < 60u; unit = r32(rdram, unit + 0xF8u))
+                    if (const uint32_t id = r32(rdram, unit) & 0xFFFFu, model = r32(rdram, unit + 0x104u); (id & 0x3FFu) >= 1000u && model != 0u)
+                        beside(model, id, false);
+                std::stable_partition(spots.begin(), spots.end(), [](const Spot &s) { return s.person; });
+                spots.insert(spots.begin(), first.begin(), first.end());
+            }
+            return spots;
+        }
+        // The player can walk: the event task of the loaded place (its name lies at 0x683760) is in state 1; 2: a script runs.
+        uint32_t fieldEventState(const uint8_t *rdram, uint32_t gp)
+        {
+            const char *name = reinterpret_cast<const char *>(rdram + 0x00683760u);
+            for (uint32_t head : {gp - 0x4C8Cu, gp - 0x4C80u, gp - 0x4C74u})
+            {
+                uint32_t task = r32(rdram, head);
+                for (int n = 0; task != 0u && n < 128; ++n, task = r32(rdram, task + 0x40u))
+                    if (std::strncmp(reinterpret_cast<const char *>(rdram + (task & PS2_RAM_MASK)), name, 24u) == 0)
+                        return r32(rdram, r32(rdram, task + 0x3Cu));
+            }
+            return 0xFFu;
+        }
+        void standAt(uint8_t *rdram, const Spot &s)
+        {
+            const uint32_t model = r32(rdram, kHeroModel);
+            if (model == 0u)
+                return;
+            const float front[3] = {s.dx, 0.0f, s.dz}, right[3] = {s.dz, 0.0f, -s.dx};
+            for (uint32_t i = 0u; i < 3u; ++i)
+            {
+                wf32(rdram, model + i * 4u, right[i]);
+                wf32(rdram, model + 0x10u + i * 4u, i == 1u ? 1.0f : 0.0f);
+                wf32(rdram, model + 0x20u + i * 4u, front[i]);
+            }
+            wf32(rdram, model + 0x30u, s.x);
+            wf32(rdram, model + 0x34u, s.y);
+            wf32(rdram, model + 0x38u, s.z);
+            // The others of the party walk at his heels, and cross talks to whoever is nearer than the door: they wait
+            // some steps behind. The party lies at 0x8717A0, 448 bytes each: model +0x50, in use +0x48.
+            for (uint32_t slot = 1u; slot < 4u && !s.shadow; ++slot)
+            {
+                const uint32_t unit = 0x008717A0u + slot * 448u, other = r32(rdram, unit + 0x50u);
+                if (r32(rdram, unit + 0x48u) == 0u || other < 0x100000u || other >= 0x2000000u || other == model)
+                    continue;
+                wf32(rdram, other + 0x30u, s.x - s.dx * 350.0f + s.dz * 60.0f * (static_cast<float>(slot) - 2.0f));
+                wf32(rdram, other + 0x34u, s.y);
+                wf32(rdram, other + 0x38u, s.z - s.dz * 350.0f - s.dx * 60.0f * (static_cast<float>(slot) - 2.0f));
+            }
+        }
+        // `use`: a quarter of a second to arrive (doors one walks into start by themselves), then cross. Counters and signs
+        // want to be looked at: areas are tried in four directions until something starts.
+        void useSpotFrame(uint8_t *rdram, uint32_t gp, bool field)
+        {
+            if (g_useSpot < 0)
+                return;
+            const std::vector<Spot> spots = field && p3fes_native_present::messageSeen().date ? spotsOf(rdram, gp) : std::vector<Spot>{};
+            const bool person = static_cast<size_t>(g_useSpot) < spots.size() && spots[static_cast<size_t>(g_useSpot)].person;
+            if (static_cast<size_t>(g_useSpot) >= spots.size() || ++g_useFrames > (person ? 16 : 64) || (!(g_useLeave && g_useFrames <= 8) && (p3fes_native_present::messageSeen().open || fieldEventState(rdram, gp) != 1u)))
+            {
+                g_useSpot = -1;
+                return;
+            }
+            Spot s = spots[static_cast<size_t>(g_useSpot)];
+            const int step = (g_useFrames - 1) % 16, turn = (g_useFrames - 1) / 16;
+            if (!s.person)
+            {
+                const float x = s.dx, z = s.dz; // as the game wants it, then the other three
+                static constexpr float kTurns[4][2] = {{1.0f, 0.0f}, {-1.0f, 0.0f}, {0.0f, 1.0f}, {0.0f, -1.0f}};
+                s.dx = x * kTurns[turn][0] - z * kTurns[turn][1];
+                s.dz = z * kTurns[turn][0] + x * kTurns[turn][1];
+            }
+            if (step < 8)
+                standAt(rdram, s);
+            if (step == 7)
+                ps2PadPress("CROSS", 130);
+        }
+
+        void applyLines(char *text, uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            std::fprintf(stderr, "[p3fes-warp] now: day %d, time %u\n", static_cast<int16_t>(r32(rdram, kDatDay) & 0xFFFFu),
+                         rdram[kDatTime & PS2_RAM_MASK]);
+            for (char *line = std::strtok(text, "\r\n"); line; line = std::strtok(nullptr, "\r\n"))
+            {
+                char name[16] = {}, value[256] = {};
+                std::sscanf(line, "%15s %255s", name, value);
+                std::vector<uint32_t> list;
+                const bool numbers = parseList(value, list) && !list.empty();
+                const std::string kind = name;
+                bool known = true;
+                if (kind == "field" && numbers && list.size() >= 2u && list.size() <= 5u)
+                {
+                    std::fill(std::begin(g_cfg.fieldWords), std::end(g_cfg.fieldWords), 0u);
+                    std::copy(list.begin(), list.end(), g_cfg.fieldWords);
+                    g_cfg.field = true;
+                    g_fieldDone = false;
+                    g_timeBefore = -1;
+                }
+                else if (kind == "scene" && numbers && list.size() >= 2u && list.size() <= 3u)
+                {
+                    // EVENT/E<major>_<minor>: words 3, 4 and 5 of the block (0x1B7900 reads them)
+                    g_cfg.raw = true;
+                    g_cfg.rawSeq = 3u;
+                    g_cfg.rawWords = {0u, 0u, 0u, list[0], list[1], list.size() > 2u ? list[2] : 0u, 0u};
+                    g_rawDone = false;
+                    g_sceneRuns = true;
+                }
+                else if (kind == "tartarus" && numbers && list.size() <= 2u)
+                {
+                    g_cfg.tartarusWords[0] = list[0];
+                    g_cfg.tartarusWords[1] = list.size() > 1u ? list[1] : 0u;
+                    g_cfg.tartarus = true;
+                    g_tartarusDone = false;
+                }
+                else if (kind == "battle" && numbers && list.size() == 1u)
+                {
+                    g_cfg.encounter = list[0];
+                    g_cfg.battle = true;
+                    g_cfg.battleAt = 0.0;
+                    g_battleDone = false;
+                }
+                else if (kind == "time" && numbers && list.size() == 1u && list[0] <= 9u)
+                {
+                    g_timeBefore = g_sceneRuns ? g_timeBefore : rdram[kDatTime & PS2_RAM_MASK];
+                    rdram[kDatTime & PS2_RAM_MASK] = static_cast<uint8_t>(list[0]);
+                }
+                else if (kind == "frames" && numbers && list.size() == 1u && list[0] <= 100u)
+                    p3fes_native_present::logFrames(static_cast<int>(list[0]));
+                else if (kind == "bones" && numbers && list.size() == 1u && list[0] <= 2u)
+                    p3fes_native_model_matrices::setMode(static_cast<int>(list[0]));
+                else if (kind == "lookups" && numbers && list.size() == 1u && list[0] <= 2u)
+                    p3fes_native_user_data::setMode(static_cast<int>(list[0]));
+                else if (kind == "states" && numbers && list.size() == 1u && list[0] <= 2u)
+                    p3fes_native_frame_cuts::setStateMode(static_cast<int>(list[0]));
+                else if ((kind == "hp" || kind == "sp") && numbers && list.size() == 1u && list[0] <= 999u)
+                {
+                    (kind == "hp" ? g_cfg.hpSet : g_cfg.spSet) = list[0] != 0u; // 0 lets it go again
+                    (kind == "hp" ? g_cfg.hp : g_cfg.sp) = list[0];
+                }
+                else if (kind == "skin" && numbers && list.size() == 1u && list[0] <= 1u)
+                    setSkin(list[0] != 0u);
+                else if (kind == "new" && numbers && list.size() == 1u && list[0] <= 1u)
+                    setNew(list[0] != 0u);
+                else if (kind == "hd" && numbers && list.size() == 1u && list[0] <= 1u)
+                    p3fes_hd_textures::setOn(list[0] != 0u);
+                else if (kind == "profile")
+                    startProfile(runtime);
+                else if (kind == "compare")
+                    g_compare.start({{"moved frames at camera begin", &p3fes_native_frames::setQuickDirty, g_new},
+                                     {"frame trees", &p3fes_native_frames::setQuickTrees, g_new},
+                                     {"bones of skinned parts", &p3fes_renderware_live::setQuickPalettes, g_new},
+                                     {"bones in stretches", &p3fes_native_model_matrices::setQuick, g_new},
+                                     {"model parts in changing light", &p3fes_renderware_live::setStaticRules, g_new},
+                                     {"newest speedups", &setNew, g_new},
+                                     {"graphics packets", &p3fes_native_packets::setEnabled, g_new},
+                                     {"draw lists", &p3fes_native_draw_lists::setEnabled, g_new},
+                                     {"haze", &p3fes_native_haze::setEnabled, g_new},
+                                     {"characters keep state and bones", &setSkin, g_skin}});
+                else if (kind == "measure" && numbers && list.size() == 1u && list[0] <= 1u)
+                    ps2SetMeasuring(list[0] != 0u);
+                else if (kind == "solid" && numbers && list.size() == 1u && list[0] <= 1u)
+                    g_ps2SolidParts.store(list[0] != 0u, std::memory_order_relaxed);
+                else if (kind == "compact" && numbers && list.size() == 1u && list[0] <= 1u) // for textures loaded from now on
+                    g_ps2CompactTextures.store(list[0] != 0u, std::memory_order_relaxed);
+                else if (kind == "phases" && numbers && list.size() == 1u && list[0] <= 1u)
+                    g_ps2MeshPhases.store(list[0] != 0u, std::memory_order_relaxed);
+                else if (kind == "gpumesh" && numbers && list.size() == 1u && list[0] <= 1u)
+                    g_ps2GpuMeshes.store(list[0] != 0u, std::memory_order_relaxed);
+                else if (kind == "swizzle" && numbers && list.size() == 1u && list[0] <= 1u) // for textures loaded from now on
+                    g_ps2SwizzleTextures.store(list[0] != 0u, std::memory_order_relaxed);
+                else if (kind == "glcache" && numbers && list.size() == 1u && list[0] <= 1u)
+                    g_ps2MeshGlCache.store(static_cast<int>(list[0]), std::memory_order_relaxed);
+                else if (kind == "pace" && numbers && list.size() == 1u && list[0] <= 1u)
+                    setPace(list[0] != 0u);
+                else if (kind == "fps" && numbers && list.size() == 1u && list[0] <= 1u)
+                    p3fes_test_menu::showFps(list[0] != 0u);
+                else if (kind == "mark")
+                    std::fprintf(stderr, "[p3fes-mark] ---- the user marked this moment ----\n");
+                else if (kind == "now")
+                    ; // see needsNoField
+                else if ((kind == "foeskill" || kind == "myskill") && numbers && list.size() <= 2u &&
+                         list[0] < p3fes_debug_skills::kSkills)
+                {
+                    // foeskill/myskill id[,enemy or pc id]: the next such action uses the skill; 0 takes the request back
+                    auto &request = kind == "foeskill" ? g_skills.foe : g_skills.my;
+                    request.skill = list[0];
+                    request.unit = list.size() > 1u ? list[1] : 0u;
+                    g_skills.noTargetFor = 0u;
+                }
+                else if (kind == "foeskills")
+                    p3fes_debug_skills::list(rdram, getRegU32(ctx, 28));
+                else if (kind == "foeturn" && (!numbers || (list.size() == 1u && list[0] <= 1u)))
+                {
+                    // party actions wait until an enemy acts
+                    g_skills.foeTurn = !numbers || list[0] != 0u;
+                    g_skills.waited = 0u;
+                }
+                else if (kind == "foehp" && numbers && list.size() == 1u && list[0] <= 1u)
+                    g_cfg.foeHp = list[0] != 0u;
+                else if (kind == "party" && numbers && list.size() <= 3u && std::all_of(list.begin(), list.end(), [](uint32_t id) { return id == 0u || (id >= 2u && id <= 10u); }))
+                {
+                    for (uint32_t slot = 0u; slot < 3u; ++slot)
+                    {
+                        uint32_t v0 = 0u;
+                        callGuest(runtime->lookupFunction(kDatSetPartyId), rdram, ctx, runtime, slot, slot < list.size() ? list[slot] : 0u, 0u, 0u, v0);
+                        const uint32_t id = r16(rdram, kPartyIds + 2u * slot);
+                        if (id < 2u || id > 10u)
+                            continue;
+                        const uint32_t unit = partyUnit(id);
+                        uint32_t maxHp = 0u, level = 0u;
+                        callGuest(runtime->lookupFunction(kDatCalcGetMaxHp), rdram, ctx, runtime, unit, 0u, 0u, 0u, maxHp);
+                        callGuest(runtime->lookupFunction(kDatGetLevel), rdram, ctx, runtime, id, 0u, 0u, 0u, level);
+                        std::fprintf(stderr, "[p3fes-warp] party slot %u: character %u (unit id %u) level %u hp %u of %u sp %u\n", slot, id, r16(rdram, unit + 2u),
+                                     level & 0xFFu, r16(rdram, unit + 8u), maxHp & 0xFFFFu, r16(rdram, unit + 10u));
+                    }
+                    g_cfg.party = std::any_of(list.begin(), list.end(), [](uint32_t id) { return id != 0u; });
+                }
+                else if (kind == "persona" && numbers && list.size() <= 11u &&
+                         std::all_of(list.begin(), list.end(), [](uint32_t id) { return id >= 1u && id <= 255u; }))
+                {
+                    for (const uint32_t id : list)
+                    {
+                        if (stockSlot(rdram, id) < 12u)
+                            continue; // already there
+                        uint32_t entry = 0u;
+                        const bool ok = callGuest(runtime->lookupFunction(kDatPersonaAdd), rdram, ctx, runtime, id, 0u, 0u, 0u, entry);
+                        std::fprintf(stderr, "[p3fes-warp] persona %u: %s\n", id, !ok ? "DID NOT RETURN" : entry ? "added" : "no free slot");
+                        if (!ok)
+                            break;
+                    }
+                    for (uint32_t slot = 0u; slot < 12u; ++slot)
+                    {
+                        const uint32_t entry = kPersonaStock + slot * 0x34u;
+                        if ((r32(rdram, entry) & 1u) == 0u)
+                            continue;
+                        std::fprintf(stderr, "[p3fes-warp] stock %u: id %u level %u skills", slot, r32(rdram, entry) >> 16u, rdram[entry + 4u]);
+                        for (uint32_t i = 0u; i < 4u; ++i)
+                            std::fprintf(stderr, " %X %X", r32(rdram, entry + 0xCu + i * 4u) & 0xFFFFu, r32(rdram, entry + 0xCu + i * 4u) >> 16u);
+                        std::fprintf(stderr, "\n");
+                    }
+                }
+                else if ((kind == "equip" || kind == "wear") && numbers && list.size() == 1u &&
+                         (kind == "wear" ? (list[0] = stockSlot(rdram, list[0])) : list[0]) < 12u)
+                {
+                    uint32_t v0 = 0u;
+                    const bool ok = callGuest(runtime->lookupFunction(kDatPersonaEquip), rdram, ctx, runtime, list[0], 0u, 0u, 0u, v0);
+                    std::fprintf(stderr, "[p3fes-warp] equip slot %u: %s\n", list[0], ok && v0 ? "ok" : "refused");
+                }
+                else if (kind == "peek" && numbers && list.size() == 2u && list[1] <= 0x4000u &&
+                         list[0] < PS2_RAM_SIZE && list[1] <= PS2_RAM_SIZE - list[0])
+                {
+                    for (uint32_t at = 0u; at < list[1]; at += 16u)
+                    {
+                        char text[17] = {};
+                        uint32_t words[4] = {};
+                        for (uint32_t i = 0u; i < 16u; ++i)
+                        {
+                            const uint8_t byte = at + i < list[1] ? rdram[list[0] + at + i] : 0u;
+                            words[i / 4u] |= static_cast<uint32_t>(byte) << (8u * (i % 4u));
+                            text[i] = byte >= 32u && byte < 127u ? static_cast<char>(byte) : '.';
+                        }
+                        if (words[0] | words[1] | words[2] | words[3])
+                            std::fprintf(stderr, "[p3fes-peek] %08X %08X %08X %08X %08X %s\n", static_cast<unsigned>(list[0] + at),
+                                         static_cast<unsigned>(words[0]), static_cast<unsigned>(words[1]),
+                                         static_cast<unsigned>(words[2]), static_cast<unsigned>(words[3]), text);
+                    }
+                }
+                else if (kind == "press") // press cross[,300]: a button for some milliseconds
+                {
+                    std::string button = value;
+                    int time = 250;
+                    if (const size_t comma = button.find(','); comma != std::string::npos)
+                    {
+                        time = std::clamp(std::atoi(button.c_str() + comma + 1u), 50, 10000);
+                        button.resize(comma);
+                    }
+                    for (char &c : button)
+                        c = c >= 'a' && c <= 'z' ? static_cast<char>(c - 32) : c;
+                    known = ps2PadPress(button.c_str(), time);
+                }
+                else if (kind == "auto" && numbers && list.size() == 1u && list[0] <= 3600u)
+                    ps2PadAutoCross(static_cast<int>(list[0])); // cross again and again for so many seconds, 0 stops it
+                else if (kind == "smooth" && numbers && list.size() == 1u && (list[0] == 0u || list[0] == 2u || list[0] == 4u)) // smooth edges (raylib_vita.cpp)
+                {
+                    std::FILE *file = std::fopen("ux0:data/p3fes/smoothing.txt", "w");
+                    known = file && std::fprintf(file, "%u\n", list[0]) > 0;
+                    if (file)
+                        std::fclose(file);
+                }
+                else if (kind == "direct" && numbers && list.size() == 1u) // the player chooses for his friends (p3fes_party_control.cpp)
+                    p3fes_party_control::setEnabled(list[0] != 0u);
+                else if (kind == "heap") // who holds the memory of the game
+                    ps2xReportGuestHeap(rdram, true);
+                else if (kind == "quit") // ends the game; storybot.py then starts it again from the newest save, with the build that lies there by then
+                {
+                    std::fprintf(stderr, "[p3fes-warp] quit\n");
+                    ps2FlushMemoryCards();
+                    std::fflush(stderr);
+                    std::_Exit(0);
+                }
+                else if (kind == "keys") // keys down,down,cross: helps the bot, which then goes on by itself
+                    known = g_bot.help(value);
+                else if (kind == "bot" && numbers && list.size() == 1u && (list[0] == 2u || list[0] == 3u)) // 2: waits, 3: goes on where it was
+                    g_bot.pause(list[0] == 2u);
+                else if (kind == "bot" && numbers && list.size() == 1u && (list[0] <= 1u || list[0] == 4u)) // plays the story by itself, 4: and tries everything
+                {
+                    g_bot.start(list[0] != 0u, list[0] == 4u);
+                    ps2PadBot(0u);
+                    g_cfg.party = g_cfg.hpSet = g_cfg.spSet = list[0] != 0u;
+                    g_cfg.hp = g_cfg.sp = 999u;
+                }
+                else if (kind == "transfer" && numbers && list.size() == 1u && list[0] <= 1u) // a file or picture is being fetched: slow frames until 0 are not the game's
+                    std::fprintf(stderr, "[transfer] %s\n", list[0] != 0u ? "begins" : "ends");
+                else if (kind == "session" && numbers && list.size() == 1u && list[0] <= 1u) // the story bot with its own card, 0: back to the user's game
+                    known = startAgain(static_cast<int>(list[0]));
+                else if (kind == "session" && numbers && list.size() <= 2u && list[0] == 2u) // the list of saves; 2,5: from the fifth
+                    known = list.size() == 2u ? beginStop(static_cast<int>(list[1]) - 1) : botStop() >= 0 ? startAgain(2) : beginStop(0);
+                else if (kind == "spots") // what the player can use here
+                {
+                    const std::vector<Spot> spots = spotsOf(rdram, getRegU32(ctx, 28));
+                    std::fprintf(stderr, "[spots] %d,%d: %u, event state %u\n", g_placeMajor, g_placeMinor, static_cast<unsigned>(spots.size()),
+                                 fieldEventState(rdram, getRegU32(ctx, 28)));
+                    const uint32_t count = r32(rdram, 0x00869F60u + 0x1144u), table = r32(rdram, 0x00869F60u + 0x1148u); // what each area does
+                    for (size_t i = 0u; i < spots.size(); ++i)
+                    {
+                        const Spot &s = spots[i];
+                        std::fprintf(stderr, "[spots] %u %s id=%u at %.0f %.0f %.0f", static_cast<unsigned>(i), s.shadow ? "shadow" : s.person ? "person" : "area", s.id, s.x, s.y, s.z);
+                        for (uint32_t w = 0u; !s.person && (s.id & 0x3FFu) < count && w < 11u; ++w)
+                            std::fprintf(stderr, " %08X", r32(rdram, table + (s.id & 0x3FFu) * 44u + w * 4u));
+                        std::fputc('\n', stderr);
+                    }
+                    // every unit of the place, with the words that point to a model (a matrix)
+                    const uint32_t world = r32(rdram, getRegU32(ctx, 28) - 0x57B0u), heads = world ? r32(rdram, world + 8u) : 0u;
+                    for (uint32_t k = 0u; heads != 0u && k < 22u; ++k)
+                        for (uint32_t unit = r32(rdram, heads + k * 4u), n = 0u; unit != 0u && n < 40u; unit = r32(rdram, unit + 0xF8u), ++n)
+                        {
+                            std::fprintf(stderr, "[units] kind %u id=%04X %08X", k, r32(rdram, unit) & 0xFFFFu, unit);
+                            for (uint32_t o = 0x10u; o < 0x220u; o += 4u)
+                            {
+                                const uint32_t p = r32(rdram, unit + o);
+                                if (p < 0x100000u || p >= 0x2000000u || (p & 15u) != 0u)
+                                    continue;
+                                const float a = rf32(rdram, p + 0x20u), b = rf32(rdram, p + 0x24u), c = rf32(rdram, p + 0x28u), l = a * a + b * b + c * c;
+                                if (l > 0.98f && l < 1.02f)
+                                    std::fprintf(stderr, " +%X:(%.0f %.0f %.0f)", o, rf32(rdram, p + 0x30u), rf32(rdram, p + 0x34u), rf32(rdram, p + 0x38u));
+                            }
+                            std::fputc('\n', stderr);
+                        }
+                }
+                else if (kind == "use" && numbers && list.size() == 1u && list[0] < 200u) // stands on spot n and presses cross
+                {
+                    g_useSpot = static_cast<int>(list[0]);
+                    g_useFrames = 0;
+                    g_useLeave = false;
+                }
+                else if (kind == "turbo" && numbers && list.size() == 1u && list[0] >= 1u && list[0] <= 8u) // tests: n times as fast
+                    ps2SetTurbo(static_cast<int>(list[0]));
+                else if (kind == "day" && numbers && list.size() == 1u && list[0] <= 364u) // only the number; no events, flags stay
+                    w32(rdram, kDatDay, (r32(rdram, kDatDay) & 0xFFFF0000u) | list[0]);
+                else if (kind == "trace") // trace 27c000-300000
+                {
+                    unsigned from = 0u, to = 0u;
+                    known = std::sscanf(value, "%x-%x", &from, &to) == 2 && from < to;
+                    if (known)
+                        std::fprintf(stderr, "[calls] counts %d functions\n", p3fes_call_trace::wrap(*runtime, from, to));
+                }
+                else if (kind == "rounding" && numbers && list.size() == 1u && list[0] <= 1u) // 1: like the PS2, 0: to the nearest
+                {
+                    // 1 + 3/4 of the last digit: 1.0 when results are cut off
+                    volatile float one = 1.0f, bit = 8.940697e-8f;
+                    const auto cut = [&] { return one + bit == 1.0f ? "cut off" : "rounded"; };
+                    const char *before = cut();
+                    ps2_game_rounding::g_cutOff = list[0] != 0u;
+                    ps2_game_rounding::keep();
+                    const char *after = cut();
+#if defined(PLATFORM_VITA)
+                    sceKernelDelayThread(100);
+#endif
+                    const char *later = cut();
+                    std::fprintf(stderr, "[p3fes-warp] results were %s, now %s, after a system call %s; put back %u times\n", before, after, later,
+                                 static_cast<unsigned>(ps2_game_rounding::g_lost));
+                }
+                else if (kind == "calls") // calls [most]
+                    p3fes_call_trace::report(numbers ? list[0] : 0u);
+                else if (kind == "skiptime") // the calendar goes on to the next part of the day (clndReqSkip)
+                {
+                    uint32_t v0 = 0u;
+                    known = callGuest(runtime->lookupFunction(0x0017FA10u), rdram, ctx, runtime, 0u, 0u, 0u, 0u, v0);
+                }
+                else if (kind == "shot" && numbers && list.size() == 1u && list[0] <= 999999u)
+                    p3fes_native_present::requestShot(static_cast<int>(list[0]));
+                else if (kind == "skip")
+                {
+                    std::vector<p3fes::native_renderer::MeshId> ids;
+                    for (const char *cursor = value; *cursor;)
+                    {
+                        char *end = nullptr;
+                        const unsigned long long id = std::strtoull(cursor, &end, 16);
+                        if (end == cursor)
+                            break;
+                        ids.push_back(id);
+                        cursor = *end == ',' ? end + 1 : end;
+                    }
+                    p3fes_native_present::setSkippedMeshes(std::move(ids));
+                }
+                else
+                    known = false;
+                std::fprintf(stderr, "[p3fes-warp] live request '%s %s' %s\n", name, value, known ? "accepted" : "NOT UNDERSTOOD");
+            }
+        }
+
+        // P3FES_WARP_LIVE: turns the lines of warp.req into the same requests the environment variables make. A thread of its
+        // own looks for the file once a second. The game thread did it up to fast45: about 2 ms each time on the memory card,
+        // and most likely the 30 to 43 ms of native time in kwlnUpdate (0x1983A0) while a room was still loading
+        // (fast44prof-1.log at 70.9 and 296.5 s, vita-1226-evening.log at 122.5 s).
+        std::mutex g_liveMutex;
+        std::string g_liveText;          // guarded by g_liveMutex
+        std::atomic<int> g_liveState{0}; // 0 the thread looks, 1 text for the game thread, 2 taken: the file can go
+        void watchLiveRequests()
+        {
+#if defined(PLATFORM_VITA)
+            const char *path = "ux0:data/p3fes/warp.req";
+#else
+            const char *path = "warp.req";
+#endif
+            for (int waited = 0;; ++waited)
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                if (botSession()) // the game itself stands still: no frame for four minutes
+                {
+                    static uint32_t seen = 0u, same = 0u;
+                    const uint32_t now = g_menuFrames.load(std::memory_order_relaxed);
+                    same = now == seen ? same + 1u : 0u;
+                    seen = now;
+                    if (same == 4u * 60u * 20u)
+                        botStartAgain(g_botDay.load(std::memory_order_relaxed), "the game stands still");
+                    static uint32_t beat = 0u; // every ten seconds a small file: whoever watches from outside need not fetch the log
+                    if (++beat % 200u == 0u)
+                        if (FILE *file = std::fopen((std::string(kBotFolder) + "now.txt").c_str(), "w"))
+                        {
+                            std::fprintf(file, "beat %u frame %u day %d time %d place %d,%d stuck %d\n", beat / 200u, now, g_botDay.load(std::memory_order_relaxed), g_botTime.load(std::memory_order_relaxed),
+                                         g_placeMajor, g_placeMinor, g_botStuck.load(std::memory_order_relaxed) ? 1 : 0);
+                            std::fclose(file);
+                        }
+                }
+                const int state = g_liveState.load(std::memory_order_acquire);
+                if (state == 2)
+                {
+                    std::remove(path);
+                    g_liveState.store(0, std::memory_order_release);
+                    continue;
+                }
+                if (waited < 20)
+                    continue;
+                waited = 0;
+                int taken = 1; // not taken for a second (no live field yet): look again, the file may be a newer one
+                if (state == 1 && !g_liveState.compare_exchange_strong(taken, 0, std::memory_order_acq_rel))
+                    continue;
+                FILE *file = std::fopen(path, "rb");
+                if (!file)
+                    continue;
+                char text[512] = {};
+                const size_t size = std::fread(text, 1u, sizeof(text) - 1u, file);
+                std::fclose(file);
+                if (size == 0u || text[size - 1u] != '\n')
+                    continue; // still being written: look again in a second
+                {
+                    std::lock_guard<std::mutex> lock(g_liveMutex);
+                    g_liveText.assign(text, size);
+                }
+                g_liveState.store(1, std::memory_order_release);
+            }
+        }
+        void readLiveRequests(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            static const bool started = [] {
+                std::thread(watchLiveRequests).detach();
+                return true;
+            }();
+            (void)started;
+            if (g_liveState.load(std::memory_order_acquire) != 1)
+                return;
+            char text[512] = {};
+            {
+                std::lock_guard<std::mutex> lock(g_liveMutex);
+                std::memcpy(text, g_liveText.data(), std::min(g_liveText.size(), sizeof(text) - 1u));
+            }
+            if (r32(rdram, kFieldGlobal) == 0u && !needsNoField(text))
+                return; // a scene request waits for a live field
+            int ready = 1;
+            if (g_liveState.compare_exchange_strong(ready, 2, std::memory_order_acq_rel))
+                applyLines(text, rdram, ctx, runtime);
+        }
+
+        // The sequence manager's work area: +8 current sequence, +9 requested one (s8, -1 = none). 0: not found.
+        uint32_t findAdmini(const uint8_t *rdram, uint32_t gp)
+        {
+            const char *name = reinterpret_cast<const char *>(rdram + ((gp - 0x67F0u) & PS2_RAM_MASK));
+            for (uint32_t head : {gp - 0x4C8Cu, gp - 0x4C80u, gp - 0x4C74u})
+            {
+                uint32_t task = r32(rdram, head);
+                for (int n = 0; task != 0u && n < 96; ++n, task = r32(rdram, task + 0x40u))
+                    if (std::strncmp(reinterpret_cast<const char *>(rdram + (task & PS2_RAM_MASK)), name, 24u) == 0)
+                        return r32(rdram, task + 0x3Cu);
+            }
+            return 0u;
+        }
+
+        // Once per game frame: tells the test menu where the game is and applies what the user chose there.
+        void menuFrame(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            g_menuFrames.fetch_add(1u, std::memory_order_relaxed);
+            const uint32_t gp = getRegU32(ctx, 28);
+            static uint32_t admini = 0u; // the task lives as long as the game
+            if (admini == 0u)
+                admini = findAdmini(rdram, gp);
+            const int seq = admini ? static_cast<int8_t>(rdram[(admini + 8u) & PS2_RAM_MASK]) : -1;
+            const int next = admini ? static_cast<int8_t>(rdram[(admini + 9u) & PS2_RAM_MASK]) : -1;
+            const bool field = r32(rdram, kFieldGlobal) != 0u, dungeon = r32(rdram, gp - 0x4A88u) != 0u;
+            static int emptyFrames = 0;
+            emptyFrames = g_sceneRuns && seq == 0 && next == -1 && !field ? emptyFrames + 1 : 0;
+            if (emptyFrames == 20) // sequence 0 stays empty: back to the lounge
+            {
+                g_sceneRuns = false;
+                std::fprintf(stderr, "[p3fes-warp] the scene is over\n");
+                if (g_timeBefore >= 0)
+                    rdram[kDatTime & PS2_RAM_MASK] = static_cast<uint8_t>(g_timeBefore);
+                char lounge[] = "field 7,2\n";
+                applyLines(lounge, rdram, ctx, runtime);
+            }
+            // Left a fight through the menu while somebody talked: the picture of the speaker is a task of its own that only the
+            // fight takes down when it ends by itself. The fight is gone here and the next place is not there yet.
+            static bool fromFight = false;
+            fromFight = (seq == static_cast<int>(kSeqBattle) && next >= 0) || (fromFight && seq == -1);
+            if (fromFight && seq == -1 && !field)
+                removeTasks(rdram, ctx, runtime, "H_CutInPlayer");
+            static int shown = -100;
+            if (const int now = ((seq * 16 + next) * 2 + field) * 2 + dungeon; now != shown)
+            {
+                shown = now;
+                std::fprintf(stderr, "[p3fes-warp] sequence %d, next %d, field %d, dungeon %d\n", seq, next, field, dungeon);
+                if (field && next < 0)
+                    ps2xReportGuestHeap(rdram, false);
+            }
+            useSpotFrame(rdram, getRegU32(ctx, 28), field);
+            static bool botStarted = false;
+            if (botSession() && !botStarted) // PS2X_PAD_SCRIPT has pressed cross from the title to the saved game
+            {
+                static int ready = 0;
+                ready = field && next < 0 ? ready + 1 : 0;
+                if (ready == 60)
+                {
+                    botStarted = true;
+                    char start[] = "bot 1\nfps 1\n", startAll[] = "bot 4\nfps 1\n";
+                    const std::vector<Stop> stops = botAtStops() ? botStops() : std::vector<Stop>{};
+                    const int at = botStop();
+                    const bool listed = at >= 0 && at < static_cast<int>(stops.size());
+                    if (listed)
+                    {
+                        g_stopUntil = stops[at].until;
+                        std::fprintf(stderr, "[bot] place %d of %u until day %d: %s\n", at + 1, static_cast<unsigned>(stops.size()), g_stopUntil, stops[at].name.c_str());
+                    }
+                    applyLines(listed && stops[at].explore ? startAll : start, rdram, ctx, runtime);
+                }
+            }
+            if (botSession() && g_bot.running())
+            {
+                static int logDay = -1000, notice = -1;
+                const int day = static_cast<int16_t>(r32(rdram, kDatDay) & 0xFFFFu);
+                if (day != logDay && field && next < 0)
+                {
+                    logDay = day;
+                    g_botDay.store(day, std::memory_order_relaxed);
+                    std::fprintf(stderr, "[bot] log goes on in the one of day %d\n", day);
+#if defined(PLATFORM_VITA)
+                    ps2xVitaBotLog(day);
+#endif
+                    std::fprintf(stderr, "[bot] log of day %d\n", day);
+                }
+                static uint32_t stuck = 0u;
+                stuck = g_bot.stuck() ? stuck + 1u : 0u;
+                g_botStuck.store(stuck != 0u, std::memory_order_relaxed);
+                g_botTime.store(rdram[kDatTime & PS2_RAM_MASK], std::memory_order_relaxed);
+                if (const int now = stuck != 0u ? 1 : 0; now != notice)
+                {
+                    notice = now;
+                    p3fes_test_menu::setNotice(now ? "Story bot is stuck" : "");
+                }
+                // nothing new for five more minutes, or the same part of the day for an hour
+                static bool gaveUp = false;
+                if (!gaveUp && g_stopUntil > 0 && day >= g_stopUntil && field && next < 0)
+                    gaveUp = !beginStop(botStop() + 1);
+                if (!gaveUp && (stuck >= 5u * 60u * 30u || g_bot.slotFrames() >= 60u * 60u * 30u))
+                    gaveUp = !botStartAgain(day, stuck ? "stuck" : "goes round in circles");
+            }
+            if (g_bot.running())
+            {
+                p3fes_story_bot::State now;
+                now.sequence = seq;
+                now.next = next;
+                now.day = static_cast<int16_t>(r32(rdram, kDatDay) & 0xFFFFu);
+                now.time = rdram[kDatTime & PS2_RAM_MASK];
+                now.major = g_placeMajor;
+                now.minor = g_placeMinor;
+                now.field = field;
+                now.dungeon = dungeon;
+                now.cardWrites = g_ps2CardWrites.load(std::memory_order_relaxed);
+                const auto message = p3fes_native_present::messageSeen();
+                now.date = message.date;
+                now.control = field && next < 0 && fieldEventState(rdram, getRegU32(ctx, 28)) == 1u;
+                const std::vector<Spot> spots = field && message.date && next < 0 ? spotsOf(rdram, getRegU32(ctx, 28)) : std::vector<Spot>{};
+                now.spots = static_cast<int>(spots.size());
+                // where one can save: the visitors' book of the lounge, the clock in the hall of Tartarus
+                const uint32_t book = g_placeMajor == 7 && g_placeMinor == 2 ? 5u : g_placeMajor == 32 && g_placeMinor == 2 ? 4u : 0xFFFFu;
+                for (size_t i = 0u; i < spots.size(); ++i)
+                    if (!spots[i].person && (spots[i].id & 0x3FFu) == book)
+                        now.saveSpot = static_cast<int>(i);
+                now.people = static_cast<int>(std::count_if(spots.begin(), spots.end(), [](const Spot &s) { return s.person && !s.shadow; }));
+                now.shadows = static_cast<int>(std::count_if(spots.begin(), spots.end(), [](const Spot &s) { return s.shadow; }));
+                static uint32_t fighterFrames = 0u;
+                now.fight = seq == static_cast<int>(kSeqBattle) || fighterFrames != p3fes_native_frames::fighterFrames();
+                fighterFrames = p3fes_native_frames::fighterFrames();
+                now.fightSteps = p3fes_native_frames::fighterSteps();
+                now.talking = message.open;
+                now.talk = message.content;
+                now.choice = message.choice;
+                const p3fes_story_bot::Action todo = g_bot.frame(now);
+                if (todo == p3fes_story_bot::Action::UseSpot)
+                {
+                    g_useSpot = g_bot.spot();
+                    g_useFrames = 0;
+                    g_useLeave = g_bot.leaving();
+                }
+                if (todo == p3fes_story_bot::Action::GoTo)
+                {
+                    char go[32];
+                    std::snprintf(go, sizeof(go), "field %d,%d\n", g_bot.goal().first, g_bot.goal().second);
+                    applyLines(go, rdram, ctx, runtime);
+                }
+                if (todo == p3fes_story_bot::Action::SkipTime)
+                {
+                    char skip[] = "skiptime\n";
+                    applyLines(skip, rdram, ctx, runtime);
+                }
+                ps2PadBot(g_useSpot >= 0 ? 0u : g_bot.buttons()); // at a spot only its own press counts
+            }
+            p3fes_test_menu::GameState state;
+            state.fight = seq == static_cast<int>(kSeqBattle);
+            state.scene = (field || dungeon) && !state.fight && next < 0;
+            state.tartarus = dungeon;
+            state.hp = g_cfg.hpSet;
+            state.sp = g_cfg.spSet;
+            state.foeHp = g_cfg.foeHp;
+            state.skin = g_skin;
+            state.speedups = g_new;
+            state.hd = p3fes_hd_textures::on();
+            state.pace = g_pace;
+            state.measure = g_ps2Measuring.load(std::memory_order_relaxed);
+            state.day = static_cast<int16_t>(r32(rdram, kDatDay) & 0xFFFFu);
+            state.time = rdram[kDatTime & PS2_RAM_MASK];
+            for (uint32_t slot = 0u; slot < 12u; ++slot)
+                state.personas += r32(rdram, kPersonaStock + slot * 0x34u) & 1u;
+            if (g_compare.running())
+            {
+                using namespace std::chrono;
+                const auto wall = duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
+                const std::string notice = g_compare.frame(gameThreadRan(), static_cast<uint64_t>(wall));
+                p3fes_test_menu::setNotice(notice);
+                if (notice.empty())
+                    startProfile(runtime);
+            }
+            else if (g_profileFrames > 0 && --g_profileFrames == 0)
+            {
+                p3fes_native_fnprof::stop(*runtime);
+                p3fes_renderware_live::setStageTimes(false);
+                p3fes_test_menu::setNotice("");
+                std::fprintf(stderr, "[compare] functions done\n");
+            }
+            std::string lines;
+            if (p3fes_test_menu::update(state, lines))
+                applyLines(lines.data(), rdram, ctx, runtime);
+        }
+
         // ---- hooks ----------------------------------------------------------------------------------------
 
         void changeSeqHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
+            if (getRegU32(ctx, 4) == 3u && getRegU32(ctx, 5) != 0u) // a story scene: words 3 and 4
+            {
+                g_placeMajor = static_cast<int>(r32(rdram, getRegU32(ctx, 5) + 12u));
+                g_placeMinor = static_cast<int>(r32(rdram, getRegU32(ctx, 5) + 16u));
+            }
             if (g_cfg.log)
             {
                 const uint32_t seq = getRegU32(ctx, 4);
@@ -277,6 +1412,11 @@ namespace p3fes_debug_warp
 
         void fieldCreateHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
+            if ((getRegU32(ctx, 5) & 0xFFFFu) != 0u)
+            {
+                g_placeMajor = static_cast<int>(getRegU32(ctx, 5) & 0xFFFFu);
+                g_placeMinor = static_cast<int>(getRegU32(ctx, 6) & 0xFFFFu);
+            }
             if (g_cfg.log)
                 std::fprintf(stderr,
                              "[p3fes-warp] field create: major=%u minor=%u a3=%u t0=%d t1=%d ra=%08X\n",
@@ -284,6 +1424,42 @@ namespace p3fes_debug_warp
                              static_cast<int16_t>(getRegU32(ctx, 8)), static_cast<int16_t>(getRegU32(ctx, 9)),
                              getRegU32(ctx, 31));
             g_fieldCreateOriginal(rdram, ctx, runtime);
+        }
+
+        void addHpHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            const uint32_t unit = getRegU32(ctx, 4);
+            if (g_bot.running() && ctx->pc == kDatCalcAddHp && static_cast<int32_t>(getRegU32(ctx, 5)) < 0 && (r32(rdram, unit) & 4u) != 0u)
+            {
+                // Half of what is left and a little more. Never all at once: fights of the story wait for things that happen
+                // while an enemy lives (May 9, the first one on the train, stood still after a first hit that killed).
+                const int32_t left = static_cast<int32_t>(r32(rdram, unit + 8u) & 0xFFFFu), hit = static_cast<int32_t>(getRegU32(ctx, 5));
+                SET_GPR_S32(ctx, 5, std::min(hit, -(left / 2 + 15)));
+            }
+            // Flag 4 at unit+0 is the one datCalcSetHp checks before it lets HP pass 999: an enemy.
+            if (g_cfg.foeHp && ctx->pc == kDatCalcAddHp && static_cast<int32_t>(getRegU32(ctx, 5)) < 0 &&
+                (r32(rdram, unit) & 4u) != 0u)
+            {
+                static bool logged = false;
+                if (!logged)
+                    std::fprintf(stderr, "[p3fes-warp] foehp: unit %08X keeps %u hp, damage %d left out\n", unit,
+                                 r32(rdram, unit + 8u) & 0xFFFFu, -static_cast<int32_t>(getRegU32(ctx, 5)));
+                logged = true;
+                SET_GPR_U32(ctx, 5, 0u);
+            }
+            g_addHpOriginal(rdram, ctx, runtime);
+        }
+
+        void readyHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            if (ctx->pc == kActionReady && (g_skills.foe.skill != 0u || g_skills.my.skill != 0u || g_skills.foeTurn))
+                p3fes_debug_skills::ready(
+                    g_skills, rdram, getRegU32(ctx, 28), getRegU32(ctx, 4),
+                    [&](uint32_t action, uint32_t skill, uint32_t &scope) {
+                        return callGuest(runtime->lookupFunction(kSkillCandidates), rdram, ctx, runtime, action,
+                                         action + 0x88u, skill, 0u, scope);
+                    });
+            g_readyOriginal(rdram, ctx, runtime);
         }
 
         void paraHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -405,6 +1581,32 @@ namespace p3fes_debug_warp
                             }
                         }
                     }
+                    if (g_cfg.spSet && t >= g_cfg.at && r32(rdram, kProtagonistUnit + 8u) >> 16u != g_cfg.sp)
+                    {
+                        uint32_t v0 = 0u;
+                        callGuest(runtime->lookupFunction(kDatCalcSetSp), rdram, ctx, runtime, kProtagonistUnit, g_cfg.sp, 0u, 0u, v0);
+                    }
+                    if (g_cfg.party && t >= g_cfg.at)
+                        for (uint32_t slot = 0u; slot < 3u; ++slot)
+                        {
+                            const uint32_t id = r16(rdram, kPartyIds + 2u * slot);
+                            if (id < 2u || id > 10u)
+                                continue;
+                            const uint32_t unit = partyUnit(id);
+                            uint32_t v0 = 0u;
+                            if (g_cfg.hpSet && r16(rdram, unit + 8u) != g_cfg.hp)
+                                callGuest(runtime->lookupFunction(kDatCalcSetHp), rdram, ctx, runtime, unit, g_cfg.hp, 0u, 0u, v0);
+                            if (g_cfg.spSet && r16(rdram, unit + 10u) != g_cfg.sp)
+                                callGuest(runtime->lookupFunction(kDatCalcSetSp), rdram, ctx, runtime, unit, g_cfg.sp, 0u, 0u, v0);
+                        }
+                    if (g_cfg.live)
+                        p3fes_debug_skills::frame(
+                            g_skills, rdram, getRegU32(ctx, 28),
+                            std::chrono::duration<double, std::milli>(now.time_since_epoch()).count());
+                    if (g_cfg.files || botSession())
+                        readLiveRequests(rdram, ctx, runtime);
+                    if (g_cfg.live)
+                        menuFrame(rdram, ctx, runtime);
                     const bool anyPre = g_cfg.field || g_cfg.tartarus || g_cfg.raw;
                     if (g_cfg.field && !g_fieldDone && t >= g_cfg.at)
                     {
@@ -478,6 +1680,10 @@ namespace p3fes_debug_warp
         std::vector<uint32_t> list;
         if (const char *v = std::getenv("P3FES_WARP_LOG"); v && *v && *v != '0')
             g_cfg.log = true;
+        if (const char *v = std::getenv("P3FES_WARP_LIVE"); v && *v == '1')
+            g_cfg.files = true;
+        if (const char *v = std::getenv("P3FES_TEST_MENU"); g_cfg.files || !v || *v != '0') // the test menu can be allowed at any time
+            g_cfg.live = true;
         if (const char *v = std::getenv("P3FES_WARP"); v && *v)
         {
             if (parseList(v, list) && list.size() >= 2u && list.size() <= 5u)
@@ -555,7 +1761,7 @@ namespace p3fes_debug_warp
         g_cfg.battleAt = readSeconds("P3FES_WARP_BATTLE_AT", -1.0);
         g_cfg.dumpEncounters = static_cast<uint32_t>(readSeconds("P3FES_WARP_DUMP_ENC", 0.0));
 
-        const bool wanted = g_cfg.log || !g_cfg.setFlags.empty() || !g_cfg.logFlags.empty() || g_cfg.logTasks || g_cfg.menu || g_cfg.save != 0u || g_cfg.hpSet || g_cfg.field || g_cfg.tartarus || g_cfg.battle || g_cfg.raw;
+        const bool wanted = g_cfg.live || g_cfg.log || !g_cfg.setFlags.empty() || !g_cfg.logFlags.empty() || g_cfg.logTasks || g_cfg.menu || g_cfg.save != 0u || g_cfg.hpSet || g_cfg.field || g_cfg.tartarus || g_cfg.battle || g_cfg.raw;
         if (!wanted)
             return false;
 
@@ -564,6 +1770,21 @@ namespace p3fes_debug_warp
         const bool change = installOne(runtime, kAdminiChangeSeq, &changeSeqHook, g_changeOriginal);
         const bool para = installOne(runtime, kScrGetIntPara, &paraHook, g_paraOriginal);
         const bool update = installOne(runtime, kKwlnUpdate, &updateHook, g_updateOriginal);
+        if (g_cfg.live)
+        {
+            installOne(runtime, kDatCalcAddHp, &addHpHook, g_addHpOriginal);
+            g_skills = p3fes_debug_skills::State{};
+            installOne(runtime, kActionReady, &readyHook, g_readyOriginal);
+            if (const char *v = std::getenv("P3FES_TEST_MENU"); !v || *v != '0')
+                {
+#if defined(PLATFORM_VITA)
+                    p3fes_test_menu::readLists("ux0:data/p3fes/");
+#else
+                    p3fes_test_menu::readLists("");
+#endif
+                    p3fes_test_menu::enable();
+                }
+        }
         const bool create = g_cfg.log && installOne(runtime, kFieldCreate, &fieldCreateHook, g_fieldCreateOriginal);
         std::fprintf(stderr,
                      "[p3fes-warp] installed change=%u para=%u update=%u fieldlog=%u | field=%u(F%u_%u e=%u) tartarus=%u(floor %u) "

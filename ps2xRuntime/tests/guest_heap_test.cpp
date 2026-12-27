@@ -727,8 +727,67 @@ namespace
     }
 }
 
+// Large blocks from the upper end: nothing overlaps, everything is right after each step, and small blocks that stay for ever
+// leave the upper half in one piece.
+static bool largeFromTheTop()
+{
+    constexpr uint32_t base = 0x00A00000u, limit = 0x01F00000u;
+    ps2x::GuestHeap heap;
+    heap.setLarge(0x10000u);
+    heap.reset(base, limit);
+    std::mt19937 rng(11);
+    std::map<uint32_t, uint32_t> live;
+    for (unsigned step = 0u; step < 200000u; ++step)
+    {
+        if (rng() % 5u < 3u || live.empty())
+        {
+            const uint32_t size = rng() % 12u == 0u ? 0x10000u + rng() % 0x180000u : 1u + rng() % 0x3000u, alignment = 16u << rng() % 4u;
+            const uint32_t at = heap.allocate(size, alignment);
+            if (at == 0u)
+            {
+                for (int i = 0; i < 40 && !live.empty(); ++i)
+                    heap.free(live.begin()->first), live.erase(live.begin());
+                continue;
+            }
+            const auto after = live.lower_bound(at);
+            if (at % alignment != 0u || at < base || at + size > limit || (after != live.end() && at + size > after->first) ||
+                (after != live.begin() && std::prev(after)->first + std::prev(after)->second > at))
+                return false;
+            live[at] = size;
+        }
+        else
+        {
+            auto it = live.lower_bound(base + rng() % (limit - base));
+            if (it == live.end())
+                it = live.begin();
+            if (!heap.free(it->first))
+                return false;
+            live.erase(it);
+        }
+        if (step % 500u == 0u && !heap.validate())
+            return false;
+    }
+    for (const auto &[at, size] : live)
+        heap.free(at);
+    if (!heap.validate() || heap.largestFreeBlock() != limit - base)
+        return false;
+    for (int round = 0; round < 2000; ++round) // a place of 1.8 MB comes and goes, something small stays each time
+    {
+        const uint32_t place = heap.allocate(0x1B5954u, 16u);
+        if (place == 0u || heap.allocate(48u, 16u) == 0u || !heap.free(place))
+            return false;
+    }
+    return heap.largestFreeBlock() > 0x1000000u;
+}
+
 int main(int argc, char **argv)
 {
+    std::printf("large blocks from the upper end\n");
+    if (!largeFromTheTop())
+    {
+        std::printf("FAILED\n");
+        return 1;
+    }
     const bool quick = argc > 1 && std::strcmp(argv[1], "--quick") == 0;
     const uint32_t scale = quick ? 1u : 4u;
 

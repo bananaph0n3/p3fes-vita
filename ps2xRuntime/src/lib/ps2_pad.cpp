@@ -1,4 +1,6 @@
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include "runtime/ps2_pad.h"
 #include "ps2_host_backend.h"
 #include <cstring>
@@ -7,6 +9,8 @@
 #include <cstdio>
 #include <string>
 #include <vector>
+
+std::atomic<Ps2PadFilter> g_ps2PadFilter{nullptr};
 
 extern uint64_t g_path3TraceVsync; // the current vsync count (ps2_memory.cpp)
 
@@ -95,8 +99,29 @@ namespace
         return script;
     }
 
+    // Buttons pressed by a live request of the test tools (ps2PadPress): one press at a time, and cross again and again
+    std::atomic<uint32_t> g_botPad{0u}; // what the story bot holds
+    std::atomic<uint32_t> g_livePress{0u};
+    std::atomic<int64_t> g_livePressUntil{0}, g_autoCrossUntil{0};
+    int64_t pressClock()
+    {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+    uint32_t livePressedMask()
+    {
+        if (const uint32_t bot = g_botPad.load(std::memory_order_relaxed))
+            return bot;
+        const int64_t until = g_livePressUntil.load(std::memory_order_relaxed), cross = g_autoCrossUntil.load(std::memory_order_relaxed);
+        if (until == 0 && cross == 0)
+            return 0u;
+        const int64_t now = pressClock();
+        return (now < until ? g_livePress.load(std::memory_order_relaxed) : 0u) | (now < cross && now % 1200 < 200 ? 0x4000u : 0u);
+    }
+
     uint32_t scriptedPressedMask()
     {
+        if (const uint32_t live = livePressedMask())
+            return live;
         const auto &script = padScript();
         if (script.empty())
             return 0u;
@@ -145,18 +170,27 @@ namespace
         return value;
     }
 
-    uint8_t stickByte(float axis)
+    // Converts one stick. The dead zone applies to the tilt, not to each axis: cutting the axes apart weakened the
+    // diagonals, and a stick that reaches a little less in one of them made the character walk there. Full tilt counts
+    // from kFullTilt on, because worn sticks do not reach the edge in every direction. Full tilt then goes past the
+    // circle an axis can hold, as a PS2 stick does: P3FES (K_VPad_UpdateTask 0x1E05B0) zeroes an axis within 48 of the
+    // centre and runs only if the rest is at least 125 long, so a plain circle walks 10 to 22 degrees off each axis.
+    void stickBytes(float x, float y, uint8_t &outX, uint8_t &outY)
     {
+        constexpr float kFullTilt = 0.85f;
+        constexpr float kReach = 140.0f;
         const float dz = stickDeadzone();
-        const float mag = axis < 0.0f ? -axis : axis;
-        if (mag <= dz)
-            return kPadStickCenter;
-        float scaled = (mag - dz) / (1.0f - dz);
-        if (scaled > 1.0f)
-            scaled = 1.0f;
-        const float signedValue = axis < 0.0f ? -scaled : scaled;
-        const int value = 128 + static_cast<int>(signedValue * 127.5f);
-        return static_cast<uint8_t>(value < 0 ? 0 : (value > 255 ? 255 : value));
+        const float tilt = std::sqrt(x * x + y * y);
+        outX = outY = kPadStickCenter;
+        if (tilt <= dz)
+            return;
+        const float full = dz < kFullTilt ? kFullTilt : 1.0f;
+        const float strength = std::min((tilt - dz) / std::max(full - dz, 0.01f), 1.0f) * kReach / tilt;
+        const auto byte = [strength](float axis) {
+            return static_cast<uint8_t>(128 + std::lround(std::clamp(axis * strength, -127.0f, 127.0f)));
+        };
+        outX = byte(x);
+        outY = byte(y);
     }
 }
 
@@ -198,10 +232,10 @@ namespace
             if (GetGamepadAxisMovement(gamepad, GAMEPAD_AXIS_RIGHT_TRIGGER) > 0.3f)
                 pressed |= PAD_R2;
 
-            sticks[2] = stickByte(GetGamepadAxisMovement(gamepad, GAMEPAD_AXIS_LEFT_X));
-            sticks[3] = stickByte(GetGamepadAxisMovement(gamepad, GAMEPAD_AXIS_LEFT_Y));
-            sticks[0] = stickByte(GetGamepadAxisMovement(gamepad, GAMEPAD_AXIS_RIGHT_X));
-            sticks[1] = stickByte(GetGamepadAxisMovement(gamepad, GAMEPAD_AXIS_RIGHT_Y));
+            stickBytes(GetGamepadAxisMovement(gamepad, GAMEPAD_AXIS_LEFT_X),
+                       GetGamepadAxisMovement(gamepad, GAMEPAD_AXIS_LEFT_Y), sticks[2], sticks[3]);
+            stickBytes(GetGamepadAxisMovement(gamepad, GAMEPAD_AXIS_RIGHT_X),
+                       GetGamepadAxisMovement(gamepad, GAMEPAD_AXIS_RIGHT_Y), sticks[0], sticks[1]);
         }
 
         // Keyboard always works, also alongside a controller.
@@ -227,6 +261,30 @@ namespace
     }
 
     std::atomic<uint16_t> g_latchedButtons{0u};
+}
+
+// Live requests `press` and `auto` (p3fes_debug_warp.cpp): a button by its script name for some milliseconds, or cross every
+// 1.2 seconds for some seconds. False: no such button.
+bool ps2PadPress(const char *name, int milliseconds)
+{
+    const uint32_t mask = scriptButtonMask(name);
+    if (mask == 0u)
+        return false;
+    g_livePress.store(mask, std::memory_order_relaxed);
+    g_livePressUntil.store(pressClock() + milliseconds, std::memory_order_relaxed);
+    return true;
+}
+void ps2PadBot(uint32_t buttons) // what the story bot holds now (p3fes_story_bot::Button)
+{
+    static constexpr const char *kNames[] = {"CROSS", "DOWN", "LEFT", "CIRCLE", "UP", "RIGHT", "TRIANGLE", "SQUARE", "START"};
+    uint32_t mask = 0u;
+    for (uint32_t i = 0u; buttons >> i != 0u && i < std::size(kNames); ++i)
+        mask |= buttons >> i & 1u ? scriptButtonMask(kNames[i]) : 0u;
+    g_botPad.store(mask, std::memory_order_relaxed);
+}
+void ps2PadAutoCross(int seconds)
+{
+    g_autoCrossUntil.store(seconds > 0 ? pressClock() + 1000 * static_cast<int64_t>(seconds) : 0, std::memory_order_relaxed);
 }
 
 // Called once per host frame on the window thread (ps2_runtime.cpp): remembers every button seen down until the game's
@@ -266,6 +324,11 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
     if (scripted & 0x20000u) data[7] = 0xFFu;
     if (scripted & 0x40000u) data[6] = 0x00u;
     if (scripted & 0x80000u) data[6] = 0xFFu;
+    if (const Ps2PadFilter filter = g_ps2PadFilter.load(std::memory_order_acquire); filter && filter(pressed))
+    {
+        pressed = 0u;
+        data[4] = data[5] = data[6] = data[7] = kPadStickCenter;
+    }
     const uint16_t btns = static_cast<uint16_t>(~pressed);
 
     data[2] = static_cast<uint8_t>(btns & 0xFF);

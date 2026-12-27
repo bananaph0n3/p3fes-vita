@@ -324,6 +324,20 @@ namespace ps2x::iop
         return served;
     }
 
+    bool IopSubsystem::sifTransfersWatched() const
+    {
+        static const bool traced = std::getenv("PS2X_IOP_DTX_TRACE") != nullptr;
+        if (traced)
+            return true;
+        for (const auto &service : m_impl->coreServices)
+        {
+            const auto *watcher = dynamic_cast<const detail::SifWatcher *>(service.get());
+            if (watcher && watcher->watchesSifTransfers() && m_impl->serviceActive(*service))
+                return true;
+        }
+        return false;
+    }
+
     void IopSubsystem::onSifTransfer(const SifTransfer &transfer)
     {
         // Debug aid: PS2X_IOP_DTX_TRACE=1 prints every EE -> IOP SIF DMA of 0x880 bytes (the CRI DTX channel blocks)

@@ -1,8 +1,10 @@
 #include "p3fes_native_raster_lifecycle.h"
+#include "p3fes_native_unswizzle.h"
 
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
 
+#include <cstdlib>
 #include <cstdio>
 #include <unordered_map>
 
@@ -54,7 +56,14 @@ namespace p3fes_native_rasters
         uint64_t g_nextGeneration = 1u;
         uint64_t g_epoch = 1u;
         RetireCallback g_onRetire = nullptr;
+        MadeCallback g_onMade = nullptr;
         Counters g_counters{};
+        std::vector<uint32_t> g_written;
+        void noteWritten(uint32_t raster)
+        {
+            if (g_written.size() < 4096u && (g_written.empty() || g_written.back() != raster))
+                g_written.push_back(raster);
+        }
 
         void createdRaster(uint32_t raster)
         {
@@ -70,6 +79,7 @@ namespace p3fes_native_rasters
             if (g_nextGeneration == 0u)
                 g_nextGeneration = 1u;
             g_entries.emplace(raster, entry);
+            noteWritten(raster); // the textures of a room are read straight into a new raster, nothing unlocks them
             ++g_counters.created;
         }
 
@@ -91,6 +101,21 @@ namespace p3fes_native_rasters
             const uint32_t raster = GPR_U32(ctx, 4);
             const GuestFunction original = originalFor(address);
             invalidate(raster);
+            if (g_onMade && raster != 0u && raster < 0x02000000u - 64u)
+            {
+                const Version made = version(raster);
+                g_onMade(rdram, raster, made.generation, made.revision);
+            }
+            // The two device unswizzlers run once per new texture, 3 to 8 ms each as guest code: a hitch whenever a
+            // battle effect appears. P3FES_NATIVE_UNSWIZZLE=0 keeps the guest code.
+            static const bool nativeUnswizzle = [] {
+                const char *value = std::getenv("P3FES_NATIVE_UNSWIZZLE");
+                return !value || *value != '0';
+            }();
+            if (nativeUnswizzle && address == kSkyRasterUnlock8To32 && p3fes_native_unswizzle::unlock8to32(rdram, ctx, runtime))
+                return;
+            if (nativeUnswizzle && address == kSkyRasterUnlock4To16 && p3fes_native_unswizzle::unlock4to16(rdram, ctx, runtime))
+                return;
             if (original)
                 original(rdram, ctx, runtime);
         }
@@ -163,9 +188,10 @@ namespace p3fes_native_rasters
         ++g_epoch;
     }
 
-    bool install(PS2Runtime &runtime, RetireCallback onRetire)
+    bool install(PS2Runtime &runtime, RetireCallback onRetire, MadeCallback onMade)
     {
         g_onRetire = onRetire;
+        g_onMade = onMade;
         bool allInstalled = true;
         for (const HookSpec &spec : kHooks)
         {
@@ -225,7 +251,16 @@ namespace p3fes_native_rasters
         if (entry.revision == 0u)
             entry.revision = 1u;
         ++g_counters.invalidated;
+        noteWritten(raster);
     }
+
+    void takeWritten(std::vector<uint32_t> &out)
+    {
+        out.insert(out.end(), g_written.begin(), g_written.end());
+        g_written.clear();
+    }
+
+    bool exists(uint32_t raster) { return g_entries.find(raster) != g_entries.end(); }
 
     void retire(uint32_t raster)
     {

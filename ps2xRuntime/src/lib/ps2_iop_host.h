@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ps2x/iop/iop_host.h"
+#include "ps2_iop_posted.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -8,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 
 class PS2Runtime;
 struct R5900Context;
@@ -48,8 +50,8 @@ public:
     // The game thread (the EE executor) only counts EE cycles (postIopCycles); a worker thread runs the IOP up to the
     // posted time in short slices. Everything else that touches the IOP (RPC, SIF transfers, IOP RAM, module loads,
     // reset, queries) goes through syncIop(): it takes the lock the worker holds while it runs a slice and, on the
-    // executor, first runs the IOP the rest of the way to the posted time itself, so every EE <-> IOP interaction sees
-    // the IOP at the EE's time exactly as with the inline path. What IOP code does to the EE (guest RAM writes, SIF
+    // executor, first runs the IOP to within a few ms of the posted time itself (PS2X_IOP_THREAD_LAG_US, 0 = exactly to
+    // it, as with the inline path). What IOP code does to the EE (guest RAM writes, SIF
     // command packets) is queued by the worker and applied by the executor in order, before its next IOP interaction
     // and at every post, so the guest RAM and the EE scheduler are only ever touched by the EE thread.
     enum class IopSyncKind : uint32_t
@@ -88,7 +90,10 @@ public:
         PS2IopHostAdapter *m_owner = nullptr;
     };
     // Reads PS2X_IOP_THREAD; `run` advances the IOP by EE cycles (only ever called with the IOP lock held).
-    void configureIopThread(std::function<void(uint64_t)> run);
+    void configureIopThread(std::function<void(uint64_t)> run, std::function<void(const Ps2IopPostedDma::Transfer &)> write);
+    // Executor: sends an EE -> IOP DMA on its way without waiting for the IOP (P3FES_ASYNC_SIF=0 turns it off). False: the
+    // caller does it now; `bytes` is then unchanged.
+    bool postSifTransfer(uint32_t source, uint32_t destination, std::vector<uint8_t> &bytes);
     [[nodiscard]] bool iopThreaded() const noexcept { return m_iopThread != nullptr; }
     void postIopCycles(uint64_t eeCycles) noexcept; // executor
     // catchUp=false: only exclude the worker (queries from other threads).

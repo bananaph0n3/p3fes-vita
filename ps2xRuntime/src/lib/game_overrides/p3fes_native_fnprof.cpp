@@ -34,14 +34,12 @@ namespace p3fes_native_fnprof
 #if defined(PLATFORM_VITA)
             if (ps2x_vita_pmu_read_fast && ps2x_vita_pmu_read_fast(&s.ins, &s.cyc))
                 return s;
-            return s;
-#else
+#endif
             const uint32_t ns = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count());
             s.ins = ns;
             s.cyc = ns;
             return s;
-#endif
         }
 
         struct Acc
@@ -110,6 +108,8 @@ namespace p3fes_native_fnprof
                 return;
             }
             const uint32_t ra = getRegU32(ctx, 31);
+            if (g_addr[I] == g_frameAddr && ++g_frames % g_every == 0u) // counted on the way in: in a field the frame function often pauses
+                report(runtime);
             if (++g_acc[I].entered == 1u && g_acc[I].calls == 0u && g_tracing)
                 std::fprintf(stderr, "[fnprof] first entry %08X ra=%08X\n", g_addr[I], ra);
             const int depth = g_depth < kDepth ? g_depth : kDepth;
@@ -126,10 +126,7 @@ namespace p3fes_native_fnprof
             g_orig[I](rdram, ctx, runtime);
             const Stamp t1 = now();
             if (ctx->pc != ra)
-            {
-                ++g_acc[I].incomplete;
-                return; // suspended or unwound: the call did not complete here
-            }
+                ++g_acc[I].incomplete; // suspended: what ran up to here counts, the rest runs outside the wrapper
             // the second stamp's own cost is inside [t0, t1]
             const uint64_t inIns = static_cast<uint32_t>(t1.ins - t0.ins) > g_stampIns ? static_cast<uint32_t>(t1.ins - t0.ins) - g_stampIns : 0u;
             const uint64_t inCyc = static_cast<uint32_t>(t1.cyc - t0.cyc) > g_stampCyc ? static_cast<uint32_t>(t1.cyc - t0.cyc) - g_stampCyc : 0u;
@@ -142,8 +139,6 @@ namespace p3fes_native_fnprof
             a.exclCyc += inCyc > chCyc ? inCyc - chCyc : 0u;
             g_childIns[depth] += inIns;
             g_childCyc[depth] += inCyc;
-            if (g_addr[I] == g_frameAddr && ++g_frames % g_every == 0u)
-                report(runtime);
         }
 
         template <size_t... Is>
@@ -153,11 +148,45 @@ namespace p3fes_native_fnprof
         }
     }
 
+    static bool wrap(PS2Runtime &runtime, const char *list);
+    static const char *const kTartarus =
+        "1A7FC0,1A88E0,490860,466EF0,461EA0,1127D0,4281F0,4D6B90,4B7240,18DE60,4CF3B0,1A7910,194134,34ABC0,1A7B50,1A8140,"
+        "4EEB50,19C4B0,462BB0,4C9D10,4D7F60,315F50,193EC0,4EDBA0,1AD220,4912B0,1C0D70,198468,4F2150,1D4610,19B2B0,4E3F20,"
+        "4CB7F0,4C31B0,4C9DF0,34A9C0,18E540,4D84C0,4916D0,4B9370,317730,1AD2F0,317A20,1B3E50,104040,183410,321CB0,464120,"
+        "4C2F30,4F1020,1A6350,426590,4C9E90,19D320,3BCCB0,463F20,199140,4C9AD0,1B4720,4312B0,4D4A60,3B38F0,4C32A0,1A8820,"
+        "197FE0,32C340,3CFB78,311730,320640,1A6400,559140";
+
     bool install(PS2Runtime &runtime)
     {
         const char *list = std::getenv("P3FES_FN_PROF");
-        if (!list || !*list)
-            return false;
+        return list && *list && wrap(runtime, list);
+    }
+
+    void start(PS2Runtime &runtime)
+    {
+        if (g_count == 0)
+        {
+            g_top = kMax;
+            g_every = 300u;
+            g_frames = 0u;
+            for (Acc &acc : g_acc)
+                acc = {};
+            wrap(runtime, kTartarus);
+        }
+    }
+
+    void stop(PS2Runtime &runtime)
+    {
+        if (const char *list = std::getenv("P3FES_FN_PROF"); list && *list)
+            return;
+        for (int i = g_count; i-- > 0;)
+            if (runtime.lookupFunction(g_addr[i]) == g_stubs[i])
+                runtime.replaceFunction(g_addr[i], g_orig[i]);
+        g_count = 0;
+    }
+
+    static bool wrap(PS2Runtime &runtime, const char *list)
+    {
         if (const char *e = std::getenv("P3FES_FN_PROF_FRAME"); e && *e)
             g_frameAddr = static_cast<uint32_t>(std::strtoul(e, nullptr, 16));
         if (const char *e = std::getenv("P3FES_FN_PROF_EVERY"); e && *e)

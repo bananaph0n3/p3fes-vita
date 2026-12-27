@@ -6,7 +6,6 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <array>
 #include <unordered_map>
 
 namespace p3fes_native_hanim
@@ -20,84 +19,53 @@ uint64_t g_native = 0u;
 uint64_t g_guestFallbacks = 0u;
 uint64_t g_installFailures = 0u;
 
-constexpr unsigned kSlerpTermBits = 8u;
-struct SlerpTerm
-{
-    uint32_t dotBits = 0u;
-    float angle = 0.0f;
-    float reciprocalSin = 0.0f;
-    bool valid = false;
-};
-SlerpTerm g_slerpTerms[1u << kSlerpTermBits];
-
-float unpackCompressed16(uint16_t h)
-{
-    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16u;
-    const uint32_t magnitude = h & 0x7FFFu;
-    if (magnitude == 0u)
-    {
-        float zero;
-        const uint32_t bits = sign;
-        std::memcpy(&zero, &bits, sizeof(zero));
-        return zero;
-    }
-
-    const uint32_t exponent = magnitude & 0x7800u;
-    const uint32_t fraction = magnitude & 0x07FFu;
-    const uint32_t ieee = sign | 0x38000000u | (exponent << 12u) |
-                          (fraction << 12u);
-    float result;
-    std::memcpy(&result, &ieee, sizeof(result));
-    return result;
-}
-
-uint16_t read16(const uint8_t *rdram, uint32_t address)
-{
-    return Ps2FastRead16(rdram, address);
-}
-
 float readFloat(const uint8_t *rdram, uint32_t address)
 {
-    const uint32_t bits = Ps2FastRead32(rdram, address);
     float value;
-    std::memcpy(&value, &bits, sizeof(value));
+    std::memcpy(&value, rdram + address, 4u);
     return value;
 }
 
-void writeFloat(uint8_t *rdram, uint32_t address, float value)
+bool inRange(uint32_t address, uint32_t size) { return address != 0u && address <= PS2_RAM_SIZE - size; }
+
+// Four numbers of 16 bits: sign, four bits of exponent, eleven of fraction.
+__m128 unpack(__m128i halves)
 {
-    uint32_t bits;
-    std::memcpy(&bits, &value, sizeof(bits));
-    Ps2FastWrite32(rdram, address, bits);
+    const __m128i h = _mm_unpacklo_epi16(halves, _mm_setzero_si128());
+    const __m128i magnitude = _mm_and_si128(h, _mm_set1_epi32(0x7FFF));
+    const __m128i sign = _mm_slli_epi32(_mm_and_si128(h, _mm_set1_epi32(0x8000)), 16);
+    const __m128i number = _mm_or_si128(_mm_slli_epi32(magnitude, 12), _mm_set1_epi32(0x38000000));
+    return _mm_castsi128_ps(_mm_or_si128(sign, _mm_andnot_si128(_mm_cmpeq_epi32(magnitude, _mm_setzero_si128()), number)));
 }
 
-bool finite(float x) { return std::isfinite(x); }
-
-bool canHandle(const uint8_t *rdram, const R5900Context *ctx)
+// Two sines at once for angles from 0 to pi / 2, within 2e-7.
+__m128 sine(__m128 x)
 {
-    if (!rdram || !ctx)
-        return false;
-    const uint32_t out = getRegU32(ctx, 4);
-    const uint32_t key0 = getRegU32(ctx, 5);
-    const uint32_t key1 = getRegU32(ctx, 6);
-    const uint32_t transform = getRegU32(ctx, 7);
-    const auto inRange = [](uint32_t address, uint32_t size) {
-        return address != 0u && address <= PS2_RAM_SIZE - size;
-    };
-    if (!inRange(out, 36u) || !inRange(key0, 22u) || !inRange(key1, 22u) ||
-        !inRange(transform, 24u))
-        return false;
-    const float t = ctx->f[12];
-    const float t0 = readFloat(rdram, key0 + 4u);
-    const float t1 = readFloat(rdram, key1 + 4u);
-    if (!finite(t) || !finite(t0) || !finite(t1) || t1 == t0)
-        return false;
-    for (uint32_t i = 0; i < 6u; ++i)
-        if (!finite(readFloat(rdram, transform + i * 4u)))
-            return false;
-    return true;
+    const __m128 square = _mm_mul_ps(x, x);
+    __m128 sum = _mm_set1_ps(-2.5052108e-8f);
+    for (float next : {2.7557319e-6f, -1.9841270e-4f, 8.3333333e-3f, -1.6666667e-1f})
+        sum = _mm_add_ps(_mm_mul_ps(sum, square), _mm_set1_ps(next));
+    return _mm_add_ps(x, _mm_mul_ps(_mm_mul_ps(x, square), sum));
+}
 }
 
+// Weights of the two keys on the arc between them: sin((1 - u) angle) / sin(angle) and sin(u angle) / sin(angle).
+void arcWeights(float dot, float u, float &weight0, float &weight1)
+{
+    // acos(x) = sqrt(1 - x) * polynomial (Abramowitz and Stegun 4.4.46, within 2e-8), sin(acos(x)) = sqrt(1 - x) * sqrt(1 + x).
+    float sum = -0.0012624911f;
+    for (float next : {0.0066700901f, -0.0170881256f, 0.0308918810f, -0.0501743046f, 0.0889789874f, -0.2145988016f, 1.5707963050f})
+        sum = sum * dot + next;
+    const float root = std::sqrt(1.0f - dot), angle = root * sum;
+    const float reciprocal = 1.0f / (root * std::sqrt(1.0f + dot));
+    alignas(16) float weights[4];
+    _mm_store_ps(weights, _mm_mul_ps(sine(_mm_mul_ps(_mm_set_ps(0.0f, 0.0f, u, 1.0f - u), _mm_set1_ps(angle))), _mm_set1_ps(reciprocal)));
+    weight0 = weights[0];
+    weight1 = weights[1];
+}
+
+namespace
+{
 void originalHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
 {
     if (!ctx)
@@ -114,92 +82,56 @@ void originalHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
 
 bool interpolate(uint8_t *rdram, R5900Context *ctx)
 {
-    if (!canHandle(rdram, ctx))
+    if (!rdram || !ctx ||
+        !interpolate(rdram, getRegU32(ctx, 4), getRegU32(ctx, 5), getRegU32(ctx, 6), getRegU32(ctx, 7), ctx->f[12]))
         return false;
+    ctx->pc = getRegU32(ctx, 31);
+    return true;
+}
 
-    const uint32_t out = getRegU32(ctx, 4);
-    const uint32_t key0 = getRegU32(ctx, 5);
-    const uint32_t key1 = getRegU32(ctx, 6);
-    const uint32_t transform = getRegU32(ctx, 7);
+bool interpolate(uint8_t *rdram, uint32_t out, uint32_t key0, uint32_t key1, uint32_t transform, float t)
+{
+    if (!inRange(out, 36u) || !inRange(key0, 24u) || !inRange(key1, 24u) || !inRange(transform, 24u))
+        return false;
     const float t0 = readFloat(rdram, key0 + 4u);
-    const float t1 = readFloat(rdram, key1 + 4u);
-    const float t = ctx->f[12];
-    const float u = (t - t0) / (t1 - t0);
+    const float u = (t - t0) / (readFloat(rdram, key1 + 4u) - t0);
 
-    float q0[4], q1[4];
-    float p0[3], p1[3];
-    for (uint32_t i = 0; i < 4u; ++i)
-    {
-        q0[i] = unpackCompressed16(read16(rdram, key0 + 8u + i * 2u));
-        q1[i] = unpackCompressed16(read16(rdram, key1 + 8u + i * 2u));
-    }
-    for (uint32_t i = 0; i < 3u; ++i)
-    {
-        p0[i] = unpackCompressed16(read16(rdram, key0 + 16u + i * 2u));
-        p1[i] = unpackCompressed16(read16(rdram, key1 + 16u + i * 2u));
-    }
+    const auto half = [&](uint32_t address) { return unpack(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(rdram + address))); };
+    const __m128 q0 = half(key0 + 8u);
+    __m128 q1 = half(key1 + 8u);
+    const __m128 p0 = half(key0 + 16u), p1 = half(key1 + 16u); // the fourth number is not part of the key
 
-    float dot = 0.0f;
-    for (uint32_t i = 0; i < 4u; ++i)
-        dot += q0[i] * q1[i];
+    const __m128 products = _mm_mul_ps(q0, q1);
+    const __m128 pairs = _mm_add_ps(products, _mm_movehl_ps(products, products));
+    float dot = _mm_cvtss_f32(_mm_add_ss(pairs, _mm_shuffle_ps(pairs, pairs, _MM_SHUFFLE(1, 1, 1, 1))));
     if (dot < 0.0f)
     {
         dot = -dot;
-        for (float &v : q1)
-            v = -v;
+        q1 = _mm_xor_ps(q1, _mm_set1_ps(-0.0f));
     }
-    if (!finite(dot) || dot < 0.0f || !finite(u))
+    // The guest routine has a linear branch for keys that nearly agree.
+    float weight0 = 1.0f - u, weight1 = u;
+    if (!(dot >= 0.999f))
+        arcWeights(dot, u, weight0, weight1);
+    const __m128 turn = _mm_add_ps(_mm_mul_ps(q0, _mm_set1_ps(weight0)), _mm_mul_ps(q1, _mm_set1_ps(weight1)));
+
+    const __m128 offset = _mm_loadu_ps(reinterpret_cast<const float *>(rdram + transform));
+    const __m128 scale = _mm_set_ps(0.0f, readFloat(rdram, transform + 20u), readFloat(rdram, transform + 16u), readFloat(rdram, transform + 12u));
+    const __m128 place = _mm_add_ps(_mm_mul_ps(_mm_add_ps(p0, _mm_mul_ps(_mm_sub_ps(p1, p0), _mm_set1_ps(u))), scale), offset);
+
+    // Anything infinite or not a number on the way here shows in the results. The fourth lane of `place` is no result.
+    const __m128i exponent = _mm_set1_epi32(0x7F800000);
+    const auto odd = [&](__m128 v) { return _mm_cmpeq_epi32(_mm_and_si128(_mm_castps_si128(v), exponent), exponent); };
+    const __m128i oddPlace = _mm_and_si128(odd(place), _mm_set_epi32(0, -1, -1, -1));
+    if (_mm_movemask_epi8(_mm_or_si128(odd(turn), oddPlace)) != 0)
         return false;
 
-    float weight0, weight1;
-    if (dot >= 0.999f)
-    {
-        // The guest routine has a dedicated near-parallel linear branch.
-        weight0 = 1.0f - u;
-        weight1 = u;
-    }
-    else
-    {
-        // angle and 1/sin(angle) are pure functions of dot, and the same key pair is interpolated
-        // for many consecutive frames, so memoise them (exactly: bit-identical to recomputing).
-        uint32_t dotBits;
-        std::memcpy(&dotBits, &dot, sizeof(dotBits));
-        SlerpTerm &term = g_slerpTerms[(dotBits * 0x9E3779B1u) >> (32u - kSlerpTermBits)];
-        if (!term.valid || term.dotBits != dotBits)
-        {
-            term.dotBits = dotBits;
-            term.angle = std::acos(dot);
-            term.reciprocalSin = 1.0f / std::sin(term.angle);
-            term.valid = true;
-        }
-        const float angle = term.angle;
-        const float reciprocalSin = term.reciprocalSin;
-        weight0 = std::sin((1.0f - u) * angle) * reciprocalSin;
-        weight1 = std::sin(u * angle) * reciprocalSin;
-    }
-    std::array<float, 7> results{};
-    for (uint32_t i = 0; i < 4u; ++i)
-    {
-        results[i] = q0[i] * weight0 + q1[i] * weight1;
-        if (!finite(results[i]))
-            return false;
-    }
-
-    for (uint32_t i = 0; i < 3u; ++i)
-    {
-        const float scaled = (p0[i] + (p1[i] - p0[i]) * u) *
-                             readFloat(rdram, transform + 12u + i * 4u);
-        results[4u + i] = scaled + readFloat(rdram, transform + i * 4u);
-        if (!finite(results[4u + i]))
-            return false;
-    }
-
-    for (uint32_t i = 0; i < 4u; ++i)
-        writeFloat(rdram, out + 8u + i * 4u, results[i]);
-    for (uint32_t i = 0; i < 3u; ++i)
-        writeFloat(rdram, out + 24u + i * 4u, results[4u + i]);
-
-    ctx->pc = getRegU32(ctx, 31);
+    _mm_storeu_ps(reinterpret_cast<float *>(rdram + out + 8u), turn);
+    // One number at a time: _mm_storel_epi64 becomes a store that needs an address divisible by 8 on the Vita (data abort),
+    // and the game's frames are only on multiples of 4. Vita3K does not check this.
+    _mm_store_ss(reinterpret_cast<float *>(rdram + out + 24u), place);
+    _mm_store_ss(reinterpret_cast<float *>(rdram + out + 28u), _mm_shuffle_ps(place, place, _MM_SHUFFLE(1, 1, 1, 1)));
+    _mm_store_ss(reinterpret_cast<float *>(rdram + out + 32u), _mm_movehl_ps(place, place));
     ++g_native;
     return true;
 }

@@ -613,6 +613,17 @@ void PS2IopHostAdapter::log(ps2x::iop::LogLevel level, std::string_view message)
 //              thread) for the duration of an IopSync.
 // The worker runs the IOP from `delivered` towards `posted` in slices of at most maxSlice EE cycles, releasing the lock
 // between them, and sleeps once it has caught up until posted is a wake quantum ahead. It never runs past `posted`.
+// A slice ends early when another thread wants the IOP (quantumEe).
+//
+// The EE's clock jumps when the game idles until the next vblank, and the game calls its sound drivers right after the
+// jump. Running the IOP up to that very moment took 7 ms of the game thread per frame in a fight on a Vita, while the
+// worker had not even started. So a call finds an IOP that may be up to lagEe behind, and the worker makes up for it
+// afterwards. The two chips of a PS2 are not in step either, but the lag must stay well under a field: the game sends the
+// next block of sound data one field after the last, and the IOP must have picked that one up. PS2X_IOP_THREAD_LAG_US=0
+// restores the exact time. Loading a module and a reset always see the exact time.
+// Remote calls (and the queries in front of them) carry no such blocks. The game sends one every frame, for a volume it
+// never reads back, right after the clock's jump to the vblank: catching up for it cost 1 to 2 ms of the game thread per
+// frame in a fight. They may find the IOP PS2X_IOP_THREAD_RPC_LAG_US behind (never less than the lag above).
 // ---------------------------------------------------------------------------------------------------------------------
 struct PS2IopHostAdapter::IopThread
 {
@@ -630,6 +641,10 @@ struct PS2IopHostAdapter::IopThread
 
     PS2IopHostAdapter &owner;
     std::function<void(uint64_t)> run;
+    std::function<void(const Ps2IopPostedDma::Transfer &)> write; // an EE -> IOP DMA that has arrived
+    Ps2IopPostedDma dma;                                          // the ones on their way
+    bool postDma = true;                                          // P3FES_ASYNC_SIF
+    std::atomic<uint64_t> dmaPosted{0};
     std::mutex runMutex;
     std::atomic<uint64_t> posted{0};
     uint64_t postedLocal = 0; // executor only
@@ -648,6 +663,9 @@ struct PS2IopHostAdapter::IopThread
     std::atomic<uint32_t> deferredCount{0};
     uint64_t wakeEe = 294912u;  // EE cycles (1 ms) the executor posts before it wakes the worker
     uint64_t sliceEe = 294912u; // longest run with the lock held (1 ms of guest time)
+    uint64_t quantumEe = 36864u; // within a slice, how often the worker looks whether someone waits for the IOP (0.125 ms)
+    uint64_t lagEe = 8000u * 295u; // how far behind the EE a call may find the IOP
+    uint64_t rpcLagEe = 33000u * 295u; // the same for remote calls and queries
     bool diag = false;
     bool timing = false; // diag, or PS2X_FRAME_LIST: time the syncs (cumulative totals for the per-frame [fdip] lines)
     std::atomic<uint64_t> totCount{0}, totWaitUs{0}, totTailUs{0}, totHoldUs{0}, totTailEe{0};
@@ -684,6 +702,16 @@ struct PS2IopHostAdapter::IopThread
         return 0u;
 #endif
     }
+    static int threadCore()
+    {
+#if defined(PLATFORM_VITA)
+        SceKernelThreadInfo info{};
+        info.size = sizeof(info);
+        return sceKernelGetThreadInfo(sceKernelGetThreadId(), &info) < 0 ? -1 : static_cast<int>(info.currentCpuId);
+#else
+        return -1;
+#endif
+    }
     static void raiseMax(std::atomic<uint64_t> &slot, uint64_t value)
     {
         uint64_t old = slot.load(std::memory_order_relaxed);
@@ -692,13 +720,22 @@ struct PS2IopHostAdapter::IopThread
         }
     }
 
-    IopThread(PS2IopHostAdapter &o, std::function<void(uint64_t)> r)
-        : owner(o), run(std::move(r))
+    IopThread(PS2IopHostAdapter &o, std::function<void(uint64_t)> r, std::function<void(const Ps2IopPostedDma::Transfer &)> w)
+        : owner(o), run(std::move(r)), write(std::move(w))
     {
+        if (const char *v = std::getenv("P3FES_ASYNC_SIF"))
+            postDma = v[0] != '0';
         if (const char *v = std::getenv("PS2X_IOP_THREAD_WAKE_US"))
             wakeEe = std::max<uint64_t>(1u, std::strtoull(v, nullptr, 10)) * 295u;
         if (const char *v = std::getenv("PS2X_IOP_THREAD_SLICE_US"))
             sliceEe = std::max<uint64_t>(1u, std::strtoull(v, nullptr, 10)) * 295u;
+        if (const char *v = std::getenv("PS2X_IOP_THREAD_LAG_US"))
+            lagEe = std::min<uint64_t>(std::strtoull(v, nullptr, 10), 12000u) * 295u;
+        if (lagEe == 0u)
+            rpcLagEe = 0u; // exact time asked for
+        if (const char *v = std::getenv("PS2X_IOP_THREAD_RPC_LAG_US"))
+            rpcLagEe = std::min<uint64_t>(std::strtoull(v, nullptr, 10), 50000u) * 295u;
+        rpcLagEe = std::max(rpcLagEe, lagEe);
         if (const char *v = std::getenv("PS2X_IOP_THREAD_DIAG"))
             diag = v[0] == '1';
         const char *list = std::getenv("PS2X_FRAME_LIST");
@@ -789,6 +826,32 @@ struct PS2IopHostAdapter::IopThread
         }
     }
 
+    bool arrived() const { return dma.first() != Ps2IopPostedDma::kNone && dma.first() <= deliveredMirror.load(); }
+
+    // Executor only. It arrives when a call made now would have found the IOP (see enter).
+    bool postTransfer(uint32_t source, uint32_t destination, std::vector<uint8_t> &bytes)
+    {
+        if (!postDma || !started || !t_iopExecutor || t_iopHolds)
+            return false;
+        Ps2IopPostedDma::Transfer transfer{postedLocal > lagEe ? postedLocal - lagEe : 0u, source, destination, {}};
+        transfer.bytes.swap(bytes);
+        if (!dma.push(transfer))
+        {
+            bytes.swap(transfer.bytes);
+            return false;
+        }
+        if (diag)
+            dmaPosted.fetch_add(1, std::memory_order_relaxed);
+        if (sleeping.load() && arrived())
+        {
+            {
+                std::lock_guard<std::mutex> lock(wakeMutex);
+            }
+            wakeCv.notify_one();
+        }
+        return true;
+    }
+
     void enter(IopSyncKind kind, bool catchUp)
     {
         if (t_iopHolds)
@@ -799,10 +862,21 @@ struct PS2IopHostAdapter::IopThread
         eeWaiting.fetch_sub(1);
         t_iopHolds = true;
         const uint64_t t1 = timing ? nowUs() : 0u;
+        // Whatever the EE does with the IOP comes after the DMA it sent before. What the worker left for the EE comes before
+        // anything the IOP does on this thread.
+        if (t_iopExecutor && dma.first() != Ps2IopPostedDma::kNone)
+        {
+            drainDeferred();
+            dma.flush(delivered, run, write);
+            deliveredMirror.store(delivered, std::memory_order_release);
+        }
         if (catchUp && t_iopExecutor)
         {
             drainDeferred();
-            const uint64_t p = postedLocal;
+            const uint64_t lag = kind == IopSyncKind::Module || kind == IopSyncKind::Reset ? 0u
+                                 : kind == IopSyncKind::Rpc || kind == IopSyncKind::Query  ? rpcLagEe
+                                                                                           : lagEe;
+            const uint64_t p = postedLocal > lag ? postedLocal - lag : 0u;
             if (p > delivered)
             {
                 const uint64_t delta = p - delivered;
@@ -862,12 +936,18 @@ struct PS2IopHostAdapter::IopThread
     {
 #if defined(PLATFORM_VITA)
         // std::thread starts at the lowest user priority (191). The IOP thread works for the game thread: a little
-        // above it (smaller number), on a core of its own (not the game's core; PS2X_VITA_IOP_CORE=0..2 picks it).
+        // above it (smaller number), on a core of its own (not the game's core; PS2X_VITA_IOP_CORE=0..3 picks it).
+        // Core 3 belongs to the system: it only opens to a game with a plugin such as CapUnlocker, otherwise the call
+        // fails and the thread takes one of the first three.
         const char *gameValue = std::getenv("PS2X_VITA_GAME_CORE");
         const int gameCore = gameValue ? std::atoi(gameValue) : 1;
         const char *iopValue = std::getenv("PS2X_VITA_IOP_CORE");
         int core = iopValue ? std::atoi(iopValue) : -1;
-        if (core < 0 || core > 2 || core == gameCore)
+        const SceUID self = sceKernelGetThreadId();
+        int systemCore = 0; // what the kernel answered for core 3
+        if (core == 3 && (systemCore = sceKernelChangeThreadCpuAffinityMask(self, 0x80000)) < 0)
+            core = -1;
+        if (core < 0 || core > 3 || core == gameCore)
         {
             core = -1;
             for (int c = 0; c <= 2; ++c)
@@ -877,11 +957,13 @@ struct PS2IopHostAdapter::IopThread
                     break;
                 }
         }
-        const SceUID self = sceKernelGetThreadId();
         const char *prioValue = std::getenv("PS2X_VITA_IOP_PRIO"); // default 120 (the BGM feeder is 100, the game thread 128)
         sceKernelChangeThreadPriority(self, prioValue ? std::atoi(prioValue) : 120);
-        if (core >= 0)
-            sceKernelChangeThreadCpuAffinityMask(self, 0x10000 << core);
+        int answer = systemCore;
+        if (core >= 0 && core != 3)
+            answer = sceKernelChangeThreadCpuAffinityMask(self, 0x10000 << core);
+        std::fprintf(stderr, "[iopthread] core %d, answer %08X, asked for core 3: %08X\n", core, static_cast<unsigned>(answer),
+                     static_cast<unsigned>(systemCore));
 #endif
     }
 
@@ -896,13 +978,13 @@ struct PS2IopHostAdapter::IopThread
         const uint64_t cpu = threadCpuUs();
         char line[1024];
         int n = std::snprintf(line, sizeof(line),
-                              "[iopthread] %.1fs worker cpu %.0f%% slices %llu (%.2f guest ms avg, %.0f us avg, max %llu us) posts %llu wakes %llu defer ops %llu bytes %llu drain %llu/%llu us |",
-                              wall, (cpu - lastCpu) * 100.0 / (wall * 1e6), (unsigned long long)slices.load(),
+                              "[iopthread] %.1fs lag %.0f ms, worker core %d cpu %.0f%% slices %llu (%.2f guest ms avg, %.0f us avg, max %llu us) posts %llu wakes %llu defer ops %llu bytes %llu drain %llu/%llu us dma on the way %llu |",
+                              wall, lagEe / 294912.0, threadCore(), (cpu - lastCpu) * 100.0 / (wall * 1e6), (unsigned long long)slices.load(),
                               slices.load() ? sliceEeTotal.load() / 294912.0 / slices.load() : 0.0,
                               slices.load() ? (double)sliceUs.load() / slices.load() : 0.0, (unsigned long long)maxSliceUs.load(),
                               (unsigned long long)posts.load(), (unsigned long long)wakes.load(),
                               (unsigned long long)defOps.load(), (unsigned long long)defBytes.load(),
-                              (unsigned long long)drains.load(), (unsigned long long)drainUs.load());
+                              (unsigned long long)drains.load(), (unsigned long long)drainUs.load(), (unsigned long long)dmaPosted.exchange(0));
         lastCpu = cpu;
         static const char *const names[] = {"rpc", "sif", "mem", "mod", "reset", "query"};
         for (size_t k = 0; k < static_cast<size_t>(IopSyncKind::Count) && n > 0 && n < static_cast<int>(sizeof(line)) - 160; ++k)
@@ -933,7 +1015,7 @@ struct PS2IopHostAdapter::IopThread
                 std::unique_lock<std::mutex> lock(wakeMutex);
                 sleeping.store(true);
                 wakeCv.wait(lock, [this]
-                            { return stop.load() || posted.load() - deliveredMirror.load() >= wakeEe; });
+                            { return stop.load() || posted.load() - deliveredMirror.load() >= wakeEe || arrived(); });
                 sleeping.store(false);
             }
             for (;;)
@@ -944,14 +1026,22 @@ struct PS2IopHostAdapter::IopThread
                 while (eeWaiting.load() != 0 && !stop.load())
                     std::this_thread::yield();
                 std::unique_lock<std::mutex> lock(runMutex);
+                dma.applyDue(delivered, write);
                 const uint64_t p = posted.load();
                 if (p <= delivered)
                     break;
-                const uint64_t delta = std::min<uint64_t>(p - delivered, sliceEe);
                 const uint64_t t0 = diag ? nowUs() : 0u;
-                run(delta);
-                delivered += delta;
-                deliveredMirror.store(delivered, std::memory_order_release);
+                uint64_t delta = 0u;
+                do
+                {
+                    const uint64_t step = dma.room(delivered, std::min({p - delivered, sliceEe - delta, quantumEe}));
+                    run(step);
+                    delivered += step;
+                    delta += step;
+                    deliveredMirror.store(delivered, std::memory_order_release);
+                    dma.applyDue(delivered, write);
+                } while (delta < sliceEe && delivered < p && eeWaiting.load(std::memory_order_relaxed) == 0 &&
+                         !stop.load(std::memory_order_relaxed));
                 if (diag)
                 {
                     const uint64_t us = nowUs() - t0;
@@ -985,12 +1075,17 @@ void PS2IopHostAdapter::queueDeferred(uint32_t kind, uint32_t a, uint32_t b, con
     m_iopThread->deferredCount.fetch_add(1u, std::memory_order_relaxed);
 }
 
-void PS2IopHostAdapter::configureIopThread(std::function<void(uint64_t)> run)
+bool PS2IopHostAdapter::postSifTransfer(uint32_t source, uint32_t destination, std::vector<uint8_t> &bytes)
+{
+    return m_iopThread && m_iopThread->postTransfer(source, destination, bytes);
+}
+
+void PS2IopHostAdapter::configureIopThread(std::function<void(uint64_t)> run, std::function<void(const Ps2IopPostedDma::Transfer &)> write)
 {
     const char *value = std::getenv("PS2X_IOP_THREAD");
     if (!value || value[0] != '1')
         return;
-    m_iopThread = std::make_unique<IopThread>(*this, std::move(run));
+    m_iopThread = std::make_unique<IopThread>(*this, std::move(run), std::move(write));
     g_frameCounterOwner.store(this, std::memory_order_release);
     std::fprintf(stderr, "[iopthread] the IOP runs on its own thread (wake %llu EE cycles, slice %llu)\n",
                  static_cast<unsigned long long>(m_iopThread->wakeEe), static_cast<unsigned long long>(m_iopThread->sliceEe));

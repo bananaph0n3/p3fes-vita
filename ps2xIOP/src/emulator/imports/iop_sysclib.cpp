@@ -74,8 +74,28 @@ namespace ps2x::iop::detail
         case 7:
             setV0(static_cast<uint32_t>(std::tolower(static_cast<unsigned char>(a0))));
             return true;
-        case 8:
-        case 9: // ctype table is optional for most IRXs.
+        case 8: // look_ctype_table: 1 upper, 2 lower, 4 digit, 8 space, 0x10 punctuation, 0x20 control, 0x40 hex letter, 0x80 blank
+        {
+            // SKSESQ and SKHSYNTH test a digit with it before they read their "maxtrack=16" and "maxentry=16". With 0 they
+            // kept 4 sequence sets, and the sound banks of later skills were refused.
+            const uint32_t c = a0 & 0xFFu;
+            uint32_t bits = 0u;
+            if (c >= 'A' && c <= 'Z')
+                bits = 1u | (c <= 'F' ? 0x40u : 0u);
+            else if (c >= 'a' && c <= 'z')
+                bits = 2u | (c <= 'f' ? 0x40u : 0u);
+            else if (c >= '0' && c <= '9')
+                bits = 4u;
+            else if (c == ' ')
+                bits = 8u | 0x80u;
+            else if (c < 0x20u || c == 0x7Fu)
+                bits = 0x20u | (c >= 9u && c <= 13u ? 8u : 0u);
+            else if (c < 0x7Fu)
+                bits = 0x10u;
+            setV0(bits);
+            return true;
+        }
+        case 9: // get_ctype_table: no table in IOP memory.
             setV0(0);
             return true;
         case 10: // memchr

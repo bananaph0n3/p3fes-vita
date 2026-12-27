@@ -73,6 +73,19 @@ int main()
     uv.posX = 0.5f; expectMiss(); uv.posX = 0.0f; restore();
     uv.posY = 0.5f; expectMiss(); uv.posY = 0.0f; restore();
 
+    // Only directional light: the place of the model does not matter, its directions do.
+    const auto localLights = state.localLights;
+    state.localLights.clear(); restore();
+    model[12] = 5.0f; model[3] = 1.0f; assert(matches());
+    model[4] = 0.5f; expectMiss(); model = kIdentityMatrix; restore();
+    // No light at all: nor does the model, nor any light.
+    state.lightingEnabled = false; expectMiss(); restore();
+    model[4] = 0.5f; state.ambientLight[0] += 1.0f; state.directionalLights.push_back({}); material.diffuse += 1.0f;
+    assert(matches());
+    materialColor[1]--; expectMiss(); materialColor[1]++;
+    model = kIdentityMatrix; state.ambientLight[0] -= 1.0f; state.directionalLights.pop_back(); material.diffuse = 1.0f;
+    state.lightingEnabled = true; state.localLights = localLights; restore();
+
     // Skin is never served from the static cache. A dual/environment pass
     // invalidates the captured base after modifying the VBO, so next draw misses.
     assert(!p3fes::native_renderer::detail::canReuseStaticVertexData(true, true));

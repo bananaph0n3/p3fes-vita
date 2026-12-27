@@ -149,4 +149,5 @@ def main():
             panel(a, b, x, y, w, h, 4, '%s/crop-%s.png' % (out, n))
 
 
-main()
+if __name__ == "__main__":
+    main()

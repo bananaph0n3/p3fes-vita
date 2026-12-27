@@ -1,4 +1,7 @@
 #include "p3fes_native_present.h"
+#include "p3fes_hd_textures.h"
+#include "p3fes_hud_owners.h"
+#include "p3fes_screen_panels.h"
 #include "p3fes_native_movie.h"
 #include "../gs/gs_draw_control.h"
 #include "runtime/ps2_perf.h"
@@ -16,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <string_view>
@@ -35,8 +39,16 @@
 #include <psp2/kernel/processmgr.h>
 #endif
 
+extern std::atomic<bool> g_ps2Measuring; // ps2_runtime.cpp
+
+#if defined(PLATFORM_VITA)
+extern std::atomic<uint32_t> g_ps2FrameRelease; // EeScheduler.cpp
+extern "C" void ps2x_vita_pace_tag(uint32_t seq); // raylib_vita.cpp
+#endif
+
 namespace p3fes_native_present
 {
+std::string ownerName(uint32_t owner);
 using namespace p3fes::native_renderer;
 
 namespace
@@ -63,13 +75,18 @@ struct SharedMeshDraw
     Matrix4 model = kIdentityMatrix;
     std::shared_ptr<const MeshDrawState> state;
     // The draw's own material colours (RGBA bytes packed as they lie in guest memory) when they are not the ones the
-    // retained state holds: the host copies the state and patches the colours (colorCount <= 8).
-    uint32_t colorOverride[8];
+    // retained state holds: the host copies the state and patches the colours (colorCount <= 32).
+    uint32_t colorOverride[32];
     uint8_t colorCount = 0;
+    // Owned by this frame. Host replay swaps it into the patched state
+    // for the duration of the synchronous renderer call.
+    mutable std::vector<Matrix4> palette;
+    std::shared_ptr<const DrawLight> light; // null: the retained state's own
+    std::shared_ptr<const DrawUv> uv;       // the same
 
     SharedMeshDraw(MeshId meshId, const Matrix4 &meshModel, const std::shared_ptr<const MeshDrawState> &retained, const uint32_t *colors,
-                   uint32_t count)
-        : id(meshId), model(meshModel), state(retained), colorCount(static_cast<uint8_t>(count))
+                   uint32_t count, const std::shared_ptr<const DrawLight> &drawLight, const std::shared_ptr<const DrawUv> &drawUv)
+        : id(meshId), model(meshModel), state(retained), colorCount(static_cast<uint8_t>(count)), light(drawLight), uv(drawUv)
     {
         for (uint32_t i = 0; i < count; ++i) colorOverride[i] = colors[i];
     }
@@ -98,6 +115,9 @@ struct ScreenDraw
     std::string textureName;
     ScreenDrawState state{};
     bool lines = false;
+    bool halves = false; // two triangles the game drew one after the other: the placement rules count them as two draws
+    bool pinnedRight = false; // see setPinnedRight
+    uint32_t owner = 0u;      // the task that drew it: hash of its name, 0 none (see setGuestMemory)
 
     ScreenDraw() = default;
     // built in place in the frame's draw list (one move of the vertices and the name instead of two)
@@ -135,6 +155,8 @@ struct TextureDefinition
     // Host thread only: g_uploadEpoch when this definition's revision was last found uploaded in the renderer, so a
     // later frame referencing the same definition skips the name lookups (see ensureTexture).
     mutable uint64_t readyEpoch = 0;
+    mutable uint32_t hdAsked = 0;      // host thread: 1 + the number of evictions when its HD picture was asked for
+    mutable uint64_t readyRelease = 0; // host thread: g_releaseCount up to which the names released are known not to be this one
 };
 
 using Draw = std::variant<MeshDraw, TransientMeshDraw, WorldLineDraw, ScreenDraw, ClearDraw, CameraDraw, TargetDraw, SharedMeshDraw>;
@@ -151,6 +173,7 @@ struct Frame
     // consumes the frame.
     std::vector<std::shared_ptr<const TextureDefinition>> textures;
     uint64_t sequence = 0;
+    uint32_t release = 0; // the game frame that drew it (g_ps2FrameRelease), for the display's pacing; 0 = none
 #if defined(PS2X_P3FES_FRAME_TRACE)
     p3fes_frame_trace::Handle trace;
     std::vector<p3fes_frame_trace::Origin> drawOrigins;
@@ -174,7 +197,15 @@ std::optional<Frame> g_pending;
 // builds the shared copy before taking the lock, the host copies the pointer.
 std::unordered_map<MeshId, std::shared_ptr<const MeshData>> g_meshDefinitions;
 std::unordered_map<std::string, std::weak_ptr<const TextureDefinition>> g_retiredTextures;
+struct RetiredMesh
+{
+    MeshId id = 0;
+    uint64_t sequence = 0; // last frame that may draw it
+};
+std::vector<RetiredMesh> g_retiredMeshes; // guarded by g_mutex
+std::optional<std::vector<MeshId>> g_skipRequest; // guarded by g_mutex, taken by the host
 std::vector<MeshDrawState> g_statePool;
+std::vector<std::vector<Matrix4>> g_palettePool; // the same for palettes of SharedMeshDraw
 std::atomic<uint32_t> g_textureDefinitionCount{0};
 constexpr size_t kStatePoolLimit = 512;
 
@@ -217,6 +248,7 @@ void clearNameCache()
     ++g_textureTableGen;
 }
 std::vector<MeshDrawState> g_stateStock;
+std::vector<std::vector<Matrix4>> g_paletteStock;
 // stockDrawState() bookkeeping: the state handed out is the back of g_stateStock (g_stockLent) or g_lentScratch.
 // A producer reset that arrives while the stock's back is lent clears the stock when the loan ends.
 MeshDrawState g_lentScratch;
@@ -224,7 +256,7 @@ bool g_stockLent = false;
 bool g_stockClearPending = false;
 // Direct-mapped MeshId -> material count of its definition, so a draw does not walk g_meshDefinitions
 // (hash, bucket, node, vector header: four dependent loads) just to learn there is nothing to retain.
-// Definitions are never replaced or erased while the producer state lives; syncProducer clears it.
+// Definitions are never replaced; retireMesh clears the slot of the one it erases and syncProducer clears all.
 struct MaterialCountSlot
 {
     MeshId id = 0;
@@ -237,7 +269,11 @@ MaterialCountSlot g_materialCountCache[256];
 std::unique_ptr<Renderer> g_renderer;
 std::unordered_set<MeshId> g_uploaded;
 std::unordered_map<std::string, uint64_t> g_uploadedTextures;
-uint64_t g_uploadEpoch = 1; // bumped whenever an uploaded texture is removed (invalidates readyEpoch)
+uint64_t g_uploadEpoch = 1; // bumped when all uploaded textures are gone (invalidates readyEpoch)
+// The last names removed from the renderer. A definition that was ready stays ready unless its name is among those removed
+// since; looking all 350 up again after every retired letter cost 2 to 3 ms per frame while a menu scrolled.
+std::array<std::string, 64> g_releaseLog;
+uint64_t g_releaseCount = 0;
 std::optional<Frame> g_hostFrame;
 // Open-addressed name -> definition index over g_hostFrame->textures (later duplicates win).
 std::vector<const TextureDefinition *> g_hostTextureIndex;
@@ -255,7 +291,7 @@ bool resourceDiagOn()
         const char *value = std::getenv("P3FES_RESOURCE_DIAG");
         return value && *value == '1';
     }();
-    return enabled;
+    return enabled && g_ps2Measuring.load(std::memory_order_relaxed);
 }
 
 // Host-thread timing of renderHostFrame, microseconds summed over the presented frames of one report window
@@ -361,6 +397,7 @@ void reportResources()
     }
     if (g_renderer)
     {
+        std::fputs(p3fes_hd_textures::report(*g_renderer).c_str(), stderr);
         const std::string backend = g_renderer->drainDiagReport();
         if (!backend.empty()) std::fputs(backend.c_str(), stderr);
     }
@@ -502,6 +539,7 @@ void syncProducer()
     g_textureDefinitions.clear();
     g_retiredEntryNames.clear();
     if (g_stockLent) g_stockClearPending = true; else g_stateStock.clear();
+    g_paletteStock.clear();
     for (MaterialCountSlot &slot : g_materialCountCache) slot = {};
     g_textureDefinitionCount.store(0, std::memory_order_relaxed);
     // The tables are emptied under the lock but destroyed after it (freeing the meshes takes a while).
@@ -513,6 +551,7 @@ void syncProducer()
         oldMeshes.swap(g_meshDefinitions);
         oldRetired.swap(g_retiredTextures);
         oldPool.swap(g_statePool);
+        g_palettePool.clear();
     }
 }
 
@@ -532,11 +571,13 @@ void resetForReuse(MeshDrawState &state)
 #define P3FES_KEEP_VECTORS(X) \
     X(materialSamplers) X(materialTextures) X(materialColors) X(materialUvTransforms) \
     X(materialDualPasses) X(materialEnvPasses) X(materialBlends) X(directionalLights) \
-    X(localLights) X(skinPalette)
+    X(localLights)
 #define X(name) auto name = std::move(state.name);
     P3FES_KEEP_VECTORS(X)
 #undef X
+    auto palette = std::move(state.skinPalette);
     state = MeshDrawState{};
+    state.skinPalette = std::move(palette);
 #define X(name) name.clear(); state.name = std::move(name);
     P3FES_KEEP_VECTORS(X)
 #undef X
@@ -638,9 +679,53 @@ void collectRetiredTextures()
     {
         if (g_renderer) g_renderer->removeTexture(name);
         g_uploadedTextures.erase(name);
-        ++g_uploadEpoch;
+        g_releaseLog[g_releaseCount++ % g_releaseLog.size()] = name;
         ++g_textureDeletes;
     }
+}
+
+std::vector<MeshId> &skippedMeshes()
+{
+    // P3FES_SKIP_MESH=<hex id>[,<hex id>...]: leave those meshes out (to find which draw paints what).
+    static std::vector<MeshId> ids = [] {
+        std::vector<MeshId> list;
+        if (const char *text = std::getenv("P3FES_SKIP_MESH"))
+            for (const char *cursor = text; *cursor;)
+            {
+                char *end = nullptr;
+                const unsigned long long id = std::strtoull(cursor, &end, 16);
+                if (end == cursor) break;
+                list.push_back(id);
+                cursor = *end == ',' ? end + 1 : end;
+            }
+        return list;
+    }();
+    return ids;
+}
+
+// Deletes the GPU copies of retired meshes that `frame` and the frames after it cannot draw.
+void collectRetiredMeshes(const Frame &frame)
+{
+    static std::vector<MeshId> released; // host thread only
+    released.clear();
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        size_t kept = 0;
+        for (const RetiredMesh &mesh : g_retiredMeshes)
+            if (mesh.sequence < frame.sequence)
+                released.push_back(mesh.id);
+            else
+                g_retiredMeshes[kept++] = mesh;
+        g_retiredMeshes.resize(kept);
+        if (g_skipRequest)
+        {
+            skippedMeshes() = std::move(*g_skipRequest);
+            g_skipRequest.reset();
+        }
+    }
+    for (const MeshId id : released)
+        if (g_uploaded.erase(id) != 0u)
+            g_renderer->removeMesh(id);
 }
 
 // ---- Frame diagnostics -------------------------------------------------------------------------
@@ -679,8 +764,22 @@ bool captureRequested(uint64_t presentedFrames)
     return true;
 }
 
+// Live request: write the draw lists of the next few frames to the log, every tenth frame, without pictures.
+std::atomic<int> g_liveDumps{0};
+std::atomic<int> g_liveShot{-1}; // live request `shot`
+
 FrameDiag frameDiagFor(uint64_t presentedFrames)
 {
+    if (presentedFrames % 10u == 0u && g_liveDumps.load(std::memory_order_relaxed) > 0)
+    {
+        g_diagLabel = 2000 + g_liveDumps.fetch_sub(1, std::memory_order_relaxed);
+        return {true, false};
+    }
+    if (g_liveShot.load(std::memory_order_relaxed) >= 0)
+    {
+        g_diagLabel = g_liveShot.exchange(-1, std::memory_order_relaxed);
+        return {false, true};
+    }
     if (captureRequested(presentedFrames))
         return {true, true};
     static const bool enabled = [] {
@@ -752,14 +851,14 @@ void dumpFrame(const Frame &frame, const std::function<std::string(const ScreenD
             const auto &c = screen->vertices.empty() ? std::array<std::uint8_t, 4>{} : screen->vertices[0].color;
             std::fprintf(stderr,
                 "[p3fes-frame] %u screen%s n=%u src=%gx%g xy=%.1f,%.1f..%.1f,%.1f z=%.5f..%.5f uv=%.4f,%.4f..%.4f,%.4f "
-                "tex=%s %ux%u blend=%u depth=%d/%d/%u atest=%d/%u/%u afail=%u clamp=%d%d linear=%d fog=%d rgba=%u,%u,%u,%u aonly=%d place=%s\n",
+                "tex=%s %ux%u blend=%u depth=%d/%d/%u atest=%d/%u/%u afail=%u clamp=%d%d linear=%d fog=%d rgba=%u,%u,%u,%u aonly=%d place=%s by=%s\n",
                 index, screen->lines ? "-lines" : "", static_cast<unsigned>(screen->vertices.size()), screen->sourceWidth, screen->sourceHeight,
                 x0, y0, x1, y1, z0, z1, u0, v0, u1, v1, screen->textureName.c_str(), tw, th,
                 static_cast<unsigned>(s.blend), s.depthTest ? 1 : 0, s.depthWrite ? 1 : 0,
                 static_cast<unsigned>(s.depthFunction), s.alphaTest.enabled ? 1 : 0, s.alphaTest.function,
                 s.alphaTest.reference, static_cast<unsigned>(s.alphaFailAction), s.clampU ? 1 : 0, s.clampV ? 1 : 0,
                 s.linearFilter ? 1 : 0, s.fog.enabled ? 1 : 0, c[0], c[1], c[2], c[3], s.alphaOnlyWrite ? 1 : 0,
-                (placementOf ? placementOf(*screen, slot) : std::string()).c_str());
+                (placementOf ? placementOf(*screen, slot) : std::string()).c_str(), ownerName(screen->owner).c_str());
         }
         else if (const auto *target = std::get_if<TargetDraw>(&draw))
             std::fprintf(stderr, "[p3fes-frame] %u target %s %s %ux%u\n", index, target->begin ? "begin" : "end",
@@ -783,7 +882,7 @@ void dumpFrame(const Frame &frame, const std::function<std::string(const ScreenD
                     for (auto it = frame.textures.rbegin(); it != frame.textures.rend(); ++it)
                         if ((*it)->texture.name == st.materialTextures[m])
                         {
-                            const auto &rgba = (*it)->texture.rgba;
+                            const auto rgba = (*it)->texture.expanded().rgba;
                             for (size_t i = 3; i < rgba.size(); i += 4)
                             {
                                 lo = std::min<unsigned>(lo, rgba[i]);
@@ -940,6 +1039,94 @@ const TextureDefinition *findHostTexture(std::string_view name)
     }
 }
 
+// Sprites that follow the 3-D world: a small texture magnified several times. Those pictures stay as they are.
+bool magnified(const ScreenDraw &screen, const TextureData &texture)
+{
+    float x0 = screen.vertices[0].x, x1 = x0, y0 = screen.vertices[0].y, y1 = y0;
+    for (const ScreenVertex &v : screen.vertices)
+        x0 = std::min(x0, v.x), x1 = std::max(x1, v.x), y0 = std::min(y0, v.y), y1 = std::max(y1, v.y);
+    return texture.width >= 2u && texture.height >= 2u && x1 - x0 >= 4.0f * static_cast<float>(texture.width) && y1 - y0 >= 4.0f * static_cast<float>(texture.height);
+}
+
+// Before a screen draw: whether it may show the HD picture (p3fes_hd_textures.h), which is asked for the first time it is needed.
+void chooseHd(const ScreenDraw &screen, bool haze)
+{
+    bool wanted = !haze && !screen.textureName.empty() && !screen.vertices.empty() && screen.textureName.compare(0, 3, "rt.") != 0;
+    const TextureDefinition *definition = wanted ? findHostTexture(screen.textureName) : nullptr;
+    wanted = definition && !magnified(screen, definition->texture);
+    if (wanted)
+    {
+        const uint32_t now = 1u + g_renderer->hdUse().evictions;
+        if (definition->hdAsked != now)
+        {
+            const bool first = definition->hdAsked == 0u;
+            definition->hdAsked = now;
+            const auto state = g_renderer->hdState(screen.textureName);
+            if (state != p3fes::native_renderer::Renderer::HdState::None)
+            {
+                if (first)
+                    p3fes_hd_textures::shown(screen.textureName, state == p3fes::native_renderer::Renderer::HdState::There);
+            }
+            else
+                for (const auto &held : g_hostFrame->textures)
+                    if (held.get() == definition)
+                    {
+                        p3fes_hd_textures::ask(*g_renderer, std::shared_ptr<const TextureData>(held, &held->texture));
+                        break;
+                    }
+        }
+    }
+    g_renderer->setHdForScreen(wanted);
+}
+
+// For the collection of the 2-D art (p3fes_hd_textures.h): what draws each texture of this frame. `world` names the haze; other sprites of
+// the scene are known by their size.
+template <class World> void noteTextureUses(const Frame &frame, const World &world)
+{
+    using p3fes_hd_textures::Use;
+    static std::unordered_set<const TextureDefinition *> onScreen;
+    onScreen.clear();
+    const auto mesh = [](const std::string &name) {
+        if (const TextureDefinition *definition = name.empty() ? nullptr : findHostTexture(name))
+            p3fes_hd_textures::noteUse(definition->texture, Use::Mesh, {});
+    };
+    const auto meshState = [&](const MeshDrawState &state) {
+        for (const auto &name : state.materialTextures) mesh(name);
+        for (const auto &pass : state.materialDualPasses) mesh(pass.textureName);
+        for (const auto &pass : state.materialEnvPasses) mesh(pass.textureName);
+    };
+    bool inTarget = false;
+    for (size_t slot = 0; slot < frame.draws.size(); ++slot)
+    {
+        const Draw &draw = frame.draws[slot];
+        if (const auto *target = std::get_if<TargetDraw>(&draw))
+            inTarget = target->begin;
+        else if (const auto *plain = std::get_if<MeshDraw>(&draw))
+            meshState(plain->state);
+        else if (const auto *shared = std::get_if<SharedMeshDraw>(&draw))
+        {
+            if (shared->state) meshState(*shared->state);
+        }
+        else if (const auto *transient = std::get_if<TransientMeshDraw>(&draw))
+        {
+            meshState(transient->state);
+            for (const auto &material : transient->mesh.materials) mesh(material.textureName);
+        }
+        else if (const auto *lines = std::get_if<WorldLineDraw>(&draw))
+            mesh(lines->textureName);
+        else if (const auto *screen = std::get_if<ScreenDraw>(&draw); screen && !screen->textureName.empty() && !screen->vertices.empty())
+        {
+            const TextureDefinition *definition = findHostTexture(screen->textureName);
+            if (!definition) continue;
+            onScreen.insert(definition);
+            p3fes_hd_textures::noteUse(definition->texture, inTarget || magnified(*screen, definition->texture) || world(slot) ? Use::World : Use::Screen, ownerName(screen->owner));
+        }
+    }
+    for (const TextureDefinition *definition : g_hostTextureList) // what is left hangs on a mesh whose draws do not name it
+        if (definition && onScreen.count(definition) == 0u)
+            p3fes_hd_textures::noteUse(definition->texture, Use::Mesh, {});
+}
+
 // Indexes g_hostFrame->textures by name; when a name appears twice the later (newer) definition wins.
 void buildHostTextureIndex()
 {
@@ -962,6 +1149,25 @@ void buildHostTextureIndex()
     }
 }
 
+bool stillReady(const TextureDefinition &definition)
+{
+    if (definition.readyEpoch != g_uploadEpoch || g_releaseCount - definition.readyRelease > g_releaseLog.size())
+        return false;
+    for (; definition.readyRelease != g_releaseCount; ++definition.readyRelease)
+        if (g_releaseLog[definition.readyRelease % g_releaseLog.size()] == definition.texture.name)
+        {
+            definition.readyEpoch = 0u;
+            return false;
+        }
+    return true;
+}
+
+void markReady(const TextureDefinition &definition)
+{
+    definition.readyEpoch = g_uploadEpoch;
+    definition.readyRelease = g_releaseCount;
+}
+
 bool ensureTexture(const std::string &name)
 {
     if (name.empty())
@@ -974,12 +1180,12 @@ bool ensureTexture(const std::string &name)
         definition = findHostTexture(name);
         if (!definition)
             return false;
-        if (definition->readyEpoch == g_uploadEpoch)
+        if (stillReady(*definition))
             return true;
         const auto uploaded = g_uploadedTextures.find(name);
         if (uploaded != g_uploadedTextures.end() && uploaded->second == definition->revision)
         {
-            definition->readyEpoch = g_uploadEpoch;
+            markReady(*definition);
             return true;
         }
         updating = uploaded != g_uploadedTextures.end();
@@ -993,7 +1199,7 @@ bool ensureTexture(const std::string &name)
         return false;
     }
     g_uploadedTextures[name] = definition->revision;
-    definition->readyEpoch = g_uploadEpoch;
+    markReady(*definition);
     ++g_textureUploads;
     if (!g_textureUploadLogged)
     {
@@ -1043,7 +1249,7 @@ void setHostPresentationPaused(bool paused)
     }
 }
 
-MeshDrawState acquireDrawState()
+MeshDrawState acquireDrawState(bool keepPoseStorage)
 {
     if (!active())
         return {};
@@ -1052,7 +1258,23 @@ MeshDrawState acquireDrawState()
         return {};
     MeshDrawState state = std::move(g_stateStock.back());
     g_stateStock.pop_back();
+    if (!keepPoseStorage) state.skinPalette.clear();
     return state;
+}
+
+std::vector<Matrix4> acquirePalette()
+{
+    std::vector<Matrix4> palette;
+    if (active())
+    {
+        syncProducer();
+        if (!g_paletteStock.empty())
+        {
+            palette.swap(g_paletteStock.back());
+            g_paletteStock.pop_back();
+        }
+    }
+    return palette;
 }
 
 MeshDrawState &stockDrawState()
@@ -1063,6 +1285,7 @@ MeshDrawState &stockDrawState()
         if (!g_stateStock.empty())
         {
             g_stockLent = true;
+            g_stateStock.back().skinPalette.clear();
             return g_stateStock.back();
         }
     }
@@ -1111,6 +1334,16 @@ void beginFrame(const Camera &camera, ClearColor clear)
         }
     }
     g_retiredEntryNames.clear();
+    if (g_paletteStock.size() < 64)
+    {
+        std::vector<std::vector<Matrix4>> taken;
+        {
+            ProducerLock lock;
+            taken.swap(g_palettePool);
+        }
+        for (auto &palette : taken)
+            g_paletteStock.emplace_back().swap(palette);
+    }
     // Reuse the drawn states the host handed back: one lock per frame, none per draw.
     if (g_stateStock.size() < 64)
     {
@@ -1291,6 +1524,47 @@ void defineMesh(MeshId id, const MeshData &mesh)
     g_meshDefinitions.try_emplace(id, std::move(shared));
 }
 
+void defineMeshShared(MeshId id, std::shared_ptr<const MeshData> mesh)
+{
+    if (!active())
+        return;
+    syncProducer();
+    if (g_meshDefinitions.find(id) != g_meshDefinitions.end())
+        return;
+    ProducerLock lock;
+    g_meshDefinitions.try_emplace(id, std::move(mesh));
+}
+
+void logFrames(int count)
+{
+    g_liveDumps.store(count, std::memory_order_relaxed);
+}
+
+void requestShot(int number)
+{
+    g_liveShot.store(number, std::memory_order_relaxed);
+}
+
+void setSkippedMeshes(std::vector<MeshId> ids)
+{
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_skipRequest = std::move(ids);
+}
+
+void retireMesh(MeshId id)
+{
+    syncProducer();
+    const auto found = g_meshDefinitions.find(id);
+    if (found == g_meshDefinitions.end())
+        return;
+    for (MaterialCountSlot &slot : g_materialCountCache)
+        if (slot.valid && slot.id == id) slot = {};
+    std::shared_ptr<const MeshData> released = std::move(found->second); // freed after the lock
+    ProducerLock lock;
+    g_meshDefinitions.erase(found);
+    g_retiredMeshes.push_back({id, g_sequence});
+}
+
 namespace
 {
 struct FramebufferTexture { uint32_t texWidth, texHeight, srcWidth, srcHeight; uint64_t snapshotFrame; };
@@ -1312,17 +1586,29 @@ void defineTexture(const TextureData &texture, uint64_t revision)
 {
     if (!active() || texture.name.empty())
         return;
+    // Placeholders are defined again for every draw: look before copying.
+    syncProducer();
+    const auto found = g_textureDefinitions.find(texture.name);
+    if (found == g_textureDefinitions.end() || !found->second.definition || found->second.definition->revision != revision)
+        defineTexture(TextureData(texture), revision);
+}
+
+void defineTexture(TextureData &&texture, uint64_t revision)
+{
+    if (!active() || texture.name.empty())
+        return;
     syncProducer();
     const auto found = g_textureDefinitions.find(texture.name);
     if (found != g_textureDefinitions.end() && found->second.definition &&
         found->second.definition->revision == revision)
         return;
-    auto definition = std::make_shared<TextureDefinition>(TextureDefinition{texture, revision});
+    const std::string name = texture.name;
+    auto definition = std::make_shared<TextureDefinition>(TextureDefinition{std::move(texture), revision});
     if (found != g_textureDefinitions.end())
         found->second.definition = std::move(definition);
     else
     {
-        g_textureDefinitions[texture.name].definition = std::move(definition);
+        g_textureDefinitions[name].definition = std::move(definition);
         g_textureDefinitionCount.store(static_cast<uint32_t>(g_textureDefinitions.size()),
                                        std::memory_order_relaxed);
     }
@@ -1408,12 +1694,22 @@ void drawMeshFromStock(MeshId id, const Matrix4 &model)
     finishLentState();
 }
 
+void DrawLight::applyTo(MeshDrawState &state) const
+{
+    state.lightingEnabled = lightingEnabled;
+    state.ambientLight = ambientLight;
+    state.directionalLights = directionalLights;
+    state.localLights = localLights;
+    state.fog = fog;
+}
+
 std::shared_ptr<const MeshDrawState> makeRetainedState(const MeshDrawState &state)
 {
     return std::make_shared<const RetainedState>(state);
 }
 
-void drawMeshShared(MeshId id, const Matrix4 &model, const std::shared_ptr<const MeshDrawState> &state, const uint32_t *colors, uint32_t colorCount)
+void drawMeshShared(MeshId id, const Matrix4 &model, const std::shared_ptr<const MeshDrawState> &state, const uint32_t *colors, uint32_t colorCount,
+                    std::vector<Matrix4> *palette, const std::shared_ptr<const DrawLight> &light, const std::shared_ptr<const DrawUv> &uv)
 {
     if (!active() || !state)
         return;
@@ -1473,7 +1769,9 @@ void drawMeshShared(MeshId id, const Matrix4 &model, const std::shared_ptr<const
 #if defined(PS2X_P3FES_FRAME_TRACE)
         recordDrawOrigin();
 #endif
-        g_building.draws.emplace_back(std::in_place_type<SharedMeshDraw>, id, model, state, colors, colorCount);
+        g_building.draws.emplace_back(std::in_place_type<SharedMeshDraw>, id, model, state, colors, colorCount, light, uv);
+        if (palette)
+            std::get<SharedMeshDraw>(g_building.draws.back()).palette.swap(*palette);
     }
 }
 
@@ -1510,6 +1808,101 @@ void drawWorldLines(std::vector<Vertex> vertices, const Matrix4 &model,
     }
 }
 
+static bool g_pinnedRight = false; // game thread
+static const uint8_t *g_guestMemory = nullptr;
+static std::mutex g_ownerMutex;
+static std::map<uint32_t, std::string> g_ownerNames; // for the log
+void setGuestMemory(const uint8_t *ram)
+{
+    g_guestMemory = ram;
+}
+static uint32_t g_messageNow = 0u, g_messageNowDraws = 0u;
+static uint32_t g_lettersNow = 0u, g_boxNow = 0u;
+static bool g_dateNow = false, g_saveNow = false, g_choiceNow = false;
+static MessageSeen g_messageLast;
+MessageSeen messageSeen()
+{
+    return g_messageLast;
+}
+static void noteMessageDraw(const ScreenDraw &draw)
+{
+    const uint32_t owner = draw.owner;
+    constexpr uint32_t kMessageTask = p3fes_hud::ownerHash("DrawMsgMng");
+    constexpr uint32_t kDateTask = p3fes_hud::ownerHash("H_DayPartsDraw");
+    // the save and load screens draw over the room, which goes on drawing below them
+    constexpr uint32_t kSaveWindow = p3fes_hud::ownerHash("mcWNDProcDraw"), kSaveList = p3fes_hud::ownerHash("mcProcDraw");
+    g_dateNow = g_dateNow || owner == kDateTask;
+    g_saveNow = g_saveNow || owner == kSaveWindow || owner == kSaveList;
+    if (owner != kMessageTask)
+        return;
+    const uint32_t texture = p3fes_hud::ownerHash(draw.textureName);
+    if (g_messageNowDraws++ == 0u)
+        g_boxNow = texture;
+    g_messageNow = g_messageNow * 31u + texture;
+    float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f;
+    for (const ScreenVertex &v : draw.vertices)
+        x0 = std::min(x0, v.x), x1 = std::max(x1, v.x), y0 = std::min(y0, v.y);
+    if (x1 - x0 < 45.0f)
+        g_lettersNow = (g_lettersNow * 31u + static_cast<uint32_t>(static_cast<int>(x0))) * 31u + static_cast<uint32_t>(static_cast<int>(y0));
+    g_choiceNow = g_choiceNow || (x1 - x0 >= 80.0f && texture != g_boxNow); // the bar below the answer that is picked
+}
+std::string ownerName(uint32_t owner)
+{
+    std::lock_guard<std::mutex> lock(g_ownerMutex);
+    const auto found = g_ownerNames.find(owner);
+    return found == g_ownerNames.end() ? "-" : found->second;
+}
+static uint32_t currentOwner()
+{
+    if (!g_guestMemory)
+        return 0u;
+    uint32_t task;
+    std::memcpy(&task, g_guestMemory + 0x7D2CF0u - 0x4C68u, 4u);
+    if (task < 0x100000u || task > 0x1FFFF00u)
+        return 0u;
+    const char *name = reinterpret_cast<const char *>(g_guestMemory + task);
+    static char lastName[24] = {};
+    static uint32_t lastOwner = 0u;
+    if (std::memcmp(name, lastName, sizeof lastName) != 0)
+    {
+        std::memcpy(lastName, name, sizeof lastName);
+        const std::string text(name, strnlen(name, sizeof lastName));
+        lastOwner = p3fes_hud::ownerHash(text);
+        std::lock_guard<std::mutex> lock(g_ownerMutex);
+        g_ownerNames.emplace(lastOwner, text);
+    }
+    return lastOwner;
+}
+void setPinnedRight(bool pinned)
+{
+    g_pinnedRight = pinned;
+}
+
+uint64_t screenDrawMark()
+{
+    if (!g_buildingOpen || g_targetOpen || g_building.draws.empty())
+        return 0u;
+    const auto *last = std::get_if<ScreenDraw>(&g_building.draws.back());
+    if (!last || last->vertices.size() != 3u || last->lines)
+        return 0u;
+    return (g_building.sequence << 20u) + g_building.draws.size();
+}
+
+bool joinScreenHalf(uint64_t mark, const ScreenVertex (&half)[3])
+{
+    if (!active() || mark == 0u)
+        return false;
+    syncProducer();
+    if (screenDrawMark() != mark)
+        return false;
+    ScreenDraw &last = std::get<ScreenDraw>(g_building.draws.back());
+    if (last.pinnedRight != g_pinnedRight || last.owner != currentOwner())
+        return false;
+    last.vertices.insert(last.vertices.end(), half, half + 3);
+    last.halves = true;
+    return true;
+}
+
 void drawScreenTriangles(std::vector<ScreenVertex> vertices, float sourceWidth, float sourceHeight,
                          std::string textureName, ScreenDrawState state)
 {
@@ -1533,7 +1926,20 @@ void drawScreenTriangles(std::vector<ScreenVertex> vertices, float sourceWidth, 
         }
         g_building.draws.emplace_back(std::in_place_type<ScreenDraw>, std::move(vertices), sourceWidth, sourceHeight,
                                       std::move(textureName), state, false);
+        std::get<ScreenDraw>(g_building.draws.back()).pinnedRight = g_pinnedRight;
+        std::get<ScreenDraw>(g_building.draws.back()).owner = currentOwner();
+        noteMessageDraw(std::get<ScreenDraw>(g_building.draws.back()));
     }
+}
+
+void drawScreenHalves(std::vector<ScreenVertex> vertices, float sourceWidth, float sourceHeight, std::string textureName,
+                      const ScreenDrawState &state)
+{
+    if (!active() || vertices.empty())
+        return;
+    drawScreenTriangles(std::move(vertices), sourceWidth, sourceHeight, std::move(textureName), state);
+    if (g_buildingOpen)
+        std::get<ScreenDraw>(g_building.draws.back()).halves = true;
 }
 
 void drawScreenLines(std::vector<ScreenVertex> vertices, float sourceWidth, float sourceHeight,
@@ -1559,6 +1965,9 @@ void drawScreenLines(std::vector<ScreenVertex> vertices, float sourceWidth, floa
         }
         g_building.draws.emplace_back(std::in_place_type<ScreenDraw>, std::move(vertices), sourceWidth, sourceHeight,
                                       std::move(textureName), state, true);
+        std::get<ScreenDraw>(g_building.draws.back()).pinnedRight = g_pinnedRight;
+        std::get<ScreenDraw>(g_building.draws.back()).owner = currentOwner();
+        noteMessageDraw(std::get<ScreenDraw>(g_building.draws.back()));
     }
 }
 
@@ -1566,6 +1975,9 @@ void endFrame()
 {
     if (!active())
         return;
+    g_messageLast = {g_messageNowDraws != 0u, g_messageNow, g_dateNow && !g_saveNow, g_choiceNow ? g_lettersNow | 1u : 0u};
+    g_dateNow = g_saveNow = g_choiceNow = false;
+    g_messageNow = g_messageNowDraws = g_lettersNow = 0u;
     syncProducer();
     if (!g_buildingOpen)
         return;
@@ -1582,6 +1994,9 @@ void endFrame()
     if (g_targetOpen)
         endTextureTarget();
     g_lastFrameDrawCount = g_building.draws.size();
+#if defined(PLATFORM_VITA)
+    g_building.release = g_ps2FrameRelease.load(std::memory_order_acquire);
+#endif
     // Latest complete frame wins. The host may present at 60 Hz while the game
     // submits at 30 Hz, so keeping only one pending frame bounds memory/latency.
     // The superseded frame (if any) is destroyed outside the lock.
@@ -1615,6 +2030,11 @@ void endFrame()
                 resetForReuse(mesh->state);
                 g_stateStock.push_back(std::move(mesh->state));
             }
+            else if (auto *shared = std::get_if<SharedMeshDraw>(&draw); shared && !shared->palette.empty())
+            {
+                if (g_paletteStock.size() < kStatePoolLimit)
+                    g_paletteStock.emplace_back().swap(shared->palette);
+            }
             else if (auto *transient = std::get_if<TransientMeshDraw>(&draw); transient && recycleTransientStates())
             {
                 if (g_stateStock.size() >= kStatePoolLimit) break;
@@ -1646,6 +2066,7 @@ bool renderHostFrame()
         return false;
 
     const Frame &frame = *g_hostFrame;
+    collectRetiredMeshes(frame);
 #if defined(PS2X_P3FES_FRAME_TRACE)
     const bool traceFrame = frame.trace && p3fes_frame_trace::rendering(frame.trace);
     const p3fes_frame_trace::Handle traceHandle = frame.trace;
@@ -1659,6 +2080,9 @@ bool renderHostFrame()
     if (timing) clockCostProbe();
     const uint64_t timingStart = timing ? nowUs() : 0u;
     uint64_t timingMark = timingStart;
+    const HostTiming timingBefore = timing ? g_timing : HostTiming{};
+    const uint64_t uploadsBefore = g_textureUploads;
+    static uint64_t lastPictureUs = 0u;
     const auto lap = [&](uint64_t &bucket) {
         if (!timing) return;
         const uint64_t now = nowUs();
@@ -1681,9 +2105,11 @@ bool renderHostFrame()
     struct ScreenLayer
     {
         float z, x0, x1, width;
+        uint32_t group = 0u;
         bool hasStrip = false; // some texture's draws span most of the width (a dialogue box, a wide panel)
         bool mixed = false;    // placed draw by draw (see above)
         float untexturedArea = 0.0f, untexturedSolidArea = 0.0f, untexturedSolidLargest = 0.0f, untexturedX0 = 1e9f, untexturedX1 = -1e9f; // draws without texture
+        size_t lastSolidSlot = 0u; // the last large solid draw without texture
     };
     // Horizontal extent of the draws of one texture inside one layer.
     struct LayerTexture
@@ -1698,11 +2124,6 @@ bool renderHostFrame()
     static std::vector<LayerTexture> layerTextures;
     layers.clear();
     layerTextures.clear();
-    // A panel: one texture whose draws run from near the left edge to near the right edge without
-    // hanging over either (a portrait covers 60 % of the width too, but overflows the right edge).
-    const auto isStrip = [](const LayerTexture &texture, float width) {
-        return texture.x0 >= -0.5f && texture.x0 <= 0.15f * width && texture.x1 >= 0.85f * width && texture.x1 <= width + 0.5f;
-    };
     // layerTextures are found by (z, name) through a small open-addressed table of indices.
     static std::vector<int32_t> layerTextureTable;
     static std::vector<int32_t> drawLayer, drawLayerTexture; // per frame.draws slot: index into layers / layerTextures (-1: none)
@@ -1712,14 +2133,35 @@ bool renderHostFrame()
     static std::vector<std::array<float, 4>> drawBox; // x0, x1, y0, y1 of the draw's vertices
     // Panels of a strip texture: the connected groups of its draws (the pieces of a 9-slice box). A panel that
     // runs across the screen is the dialogue box, any other (the choice box) is an ordinary element.
-    struct StripPanel
-    {
-        float z, x0, x1, y0, y1;
-        bool spanning;
-    };
+    using p3fes_panels::StripPanel;
     static std::vector<StripPanel> stripPanels;
     static std::vector<int32_t> drawStripPanel; // per slot: index into stripPanels (-1: not a piece of one)
     static std::vector<int32_t> panelRoot, panelSlots;
+    // Draws of different groups never decide about each other (p3fes_hud_owners.h): a layer is a depth within one group. The
+    // number of the layer's (depth, group) stands for its depth below.
+    static const bool byOwner = [] { const char *v = std::getenv("P3FES_WS_OWNERS"); return !v || *v != '0'; }();
+    static std::vector<std::pair<float, uint32_t>> layerKeys;
+    static std::vector<uint32_t> drawGroup; // per slot
+    layerKeys.clear();
+    const auto layerKey = [&](float depth, uint32_t group) {
+        for (size_t i = 0; i < layerKeys.size(); ++i)
+            if (layerKeys[i].first == depth && layerKeys[i].second == group)
+                return static_cast<float>(i);
+        layerKeys.emplace_back(depth, group);
+        return static_cast<float>(layerKeys.size() - 1u);
+    };
+    // The limits count a sprite's two triangles as the game drew them.
+    const auto tooMany = [&](const std::vector<int32_t> &slots, size_t limit) {
+        size_t count = slots.size();
+        if (2u * count <= limit)
+            return false;
+        for (const int32_t slot : slots)
+        {
+            const auto *screen = std::get_if<ScreenDraw>(&frame.draws[static_cast<size_t>(slot)]);
+            count += screen && screen->halves ? 1u : 0u;
+        }
+        return count > limit;
+    };
     layerTextureTable.assign(1024, -1);
     const auto layerTextureSlot = [&](float z, const std::string &name) {
         uint32_t zBits;
@@ -1748,11 +2190,45 @@ bool renderHostFrame()
         return !v || *v != '0';
 #endif
     }();
+    static std::vector<int32_t> hazeSlots;
+    hazeSlots.clear();
     if (widescreen == 2)
     {
+        // A menu that fills the screen is one picture made by several tasks: once a frame turns out to be one, it is looked at
+        // again with all tasks (but those with a fixed place) in one group.
+        bool grouped = true;
+    prepass:
         drawLayer.assign(frame.draws.size(), -1);
         drawLayerTexture.assign(frame.draws.size(), -1);
         drawBox.assign(frame.draws.size(), {0.0f, 0.0f, 0.0f, 0.0f});
+        // A puff of heat haze or a glow in the world: its shape drawn into alpha, then the picture behind it through that
+        // shape, both in the same place. They share their depth with the message box, and drift over the edges of the
+        // screen: counted in, they turned its layer into a mixed one and back, and the box jumped from 16:9 to 4:3.
+        const auto hazePuff = [&](const ScreenDraw &screen, size_t slot) {
+            if (screen.lines || screen.vertices.size() != 6u)
+                return false;
+            const bool light = !screen.state.alphaOnlyWrite;
+            if (light && (slot == 0u || screen.textureName.compare(0, 3, "rt.") != 0))
+                return false;
+            const auto sameBox = [&](size_t other) {
+                const auto *draw = other < frame.draws.size() ? std::get_if<ScreenDraw>(&frame.draws[other]) : nullptr;
+                if (!draw || draw->lines || draw->vertices.size() != 6u || draw->state.alphaOnlyWrite != light ||
+                    (!light && draw->textureName.compare(0, 3, "rt.") != 0))
+                    return false;
+                for (size_t i = 0; i < 6u; ++i)
+                    if (draw->vertices[i].x != screen.vertices[i].x || draw->vertices[i].y != screen.vertices[i].y)
+                        return false;
+                return true;
+            };
+            if (sameBox(light ? slot - 1u : slot + 1u))
+                return true;
+            // a shape beside the screen: its picture was left out
+            return !light && (std::all_of(screen.vertices.begin(), screen.vertices.end(), [](const ScreenVertex &v) { return v.x <= 0.0f; }) ||
+                              std::all_of(screen.vertices.begin(), screen.vertices.end(), [&](const ScreenVertex &v) { return v.x >= screen.sourceWidth; }));
+        };
+        static std::vector<std::pair<int32_t, uint8_t>> fixedSlots;
+        fixedSlots.clear();
+        drawGroup.assign(frame.draws.size(), 0u);
         bool inTarget = false, previousDepthClear = false, depthClearPair = false;
         for (size_t slot = 0; slot < frame.draws.size(); ++slot)
         {
@@ -1789,7 +2265,27 @@ bool renderHostFrame()
             const auto *screen = inTarget ? nullptr : std::get_if<ScreenDraw>(&draw);
             if (!screen || screen->vertices.empty())
                 continue;
-            const float z = screen->vertices[0].z;
+            if (screen->pinnedRight)
+                continue; // its place is known, and it says nothing about the draws that share its layer
+            const p3fes_hud::Owner owner = byOwner ? p3fes_hud::find(screen->owner) : p3fes_hud::Owner{0u, p3fes_hud::Place::Rules, 0u};
+            drawGroup[slot] = owner.group;
+            if (owner.place != p3fes_hud::Place::Rules)
+            {
+                const bool covers = owner.place == p3fes_hud::Place::Cover &&
+                    std::any_of(screen->vertices.begin(), screen->vertices.end(), [](const ScreenVertex &v) { return v.x <= 0.0f; }) &&
+                    std::any_of(screen->vertices.begin(), screen->vertices.end(), [&](const ScreenVertex &v) { return v.x >= screen->sourceWidth; });
+                fixedSlots.emplace_back(static_cast<int32_t>(slot), static_cast<uint8_t>(owner.place == p3fes_hud::Place::Left ? Renderer::ScreenPlacement::Left :
+                    owner.place == p3fes_hud::Place::Right ? Renderer::ScreenPlacement::Right : owner.place == p3fes_hud::Place::Wide ? Renderer::ScreenPlacement::Wide :
+                    owner.place == p3fes_hud::Place::Cover && !covers ? Renderer::ScreenPlacement::Centre : Renderer::ScreenPlacement::Stretch));
+                continue;
+            }
+            if (hazePuff(*screen, slot))
+            {
+                hazeSlots.push_back(static_cast<int32_t>(slot));
+                continue;
+            }
+            // (the message box keeps its own layers in a menu too: a tutorial speaks over the card draw or the battle result)
+            const float z = layerKey(screen->vertices[0].z, grouped || owner.group == p3fes_hud::kMessage ? owner.group : 0u);
             int32_t layerIndex = -1;
             for (size_t i = 0; i < layers.size(); ++i)
                 if (layers[i].z == z)
@@ -1800,6 +2296,7 @@ bool renderHostFrame()
             if (layerIndex < 0)
             {
                 layers.push_back({z, 1e9f, -1e9f, screen->sourceWidth});
+                layers.back().group = owner.group;
                 layerIndex = static_cast<int32_t>(layers.size() - 1);
             }
             ScreenLayer *layer = &layers[static_cast<size_t>(layerIndex)];
@@ -1837,7 +2334,7 @@ bool renderHostFrame()
             // Coverage of the source area, for the menu backdrop test (boxes, so a tiled backdrop adds up to 100 %).
             const float cw = std::min(bx1, screen->sourceWidth) - std::max(bx0, 0.0f);
             const float ch = std::min(by1, screen->sourceHeight) - std::max(by0, 0.0f);
-            if (cw > 0.0f && ch > 0.0f)
+            for (int part = 0; part < (screen->halves ? 2 : 1) && cw > 0.0f && ch > 0.0f; ++part)
             {
                 const bool normalBlend = (screen->state.blend == ScreenBlend::Alpha || screen->state.blend == ScreenBlend::Opaque) &&
                                          !screen->state.alphaOnlyWrite;
@@ -1853,6 +2350,8 @@ bool renderHostFrame()
                     {
                         layer->untexturedSolidArea += cw * ch;
                         layer->untexturedSolidLargest = std::max(layer->untexturedSolidLargest, cw * ch);
+                        if (cw * ch >= 0.3f * 640.0f * 448.0f)
+                            layer->lastSolidSlot = slot;
                     }
                     layer->untexturedX0 = std::min(layer->untexturedX0, bx0);
                     layer->untexturedX1 = std::max(layer->untexturedX1, bx1);
@@ -1865,58 +2364,19 @@ bool renderHostFrame()
         drawStripPanel.assign(frame.draws.size(), -1);
         for (size_t textureIndex = 0; textureIndex < layerTextures.size(); ++textureIndex)
         {
-            if (!isStrip(layerTextures[textureIndex], 640.0f))
+            const LayerTexture &texture = layerTextures[textureIndex];
+            if (!p3fes_panels::spansDialogue(texture.x0, texture.x1))
                 continue;
             // the draws of this texture, joined when their boxes touch
             panelSlots.clear();
             for (size_t slot = 0; slot < frame.draws.size(); ++slot)
                 if (drawLayerTexture[slot] == static_cast<int32_t>(textureIndex))
                     panelSlots.push_back(static_cast<int32_t>(slot));
-            if (panelSlots.size() > 192u)
+            if (tooMany(panelSlots, 192u))
                 continue;
-            panelRoot.resize(panelSlots.size());
-            for (size_t i = 0; i < panelRoot.size(); ++i)
-                panelRoot[i] = static_cast<int32_t>(i);
-            const auto find = [&](int32_t i) {
-                while (panelRoot[static_cast<size_t>(i)] != i)
-                    i = panelRoot[static_cast<size_t>(i)] = panelRoot[static_cast<size_t>(panelRoot[static_cast<size_t>(i)])];
-                return i;
-            };
-            // Pieces of one box lie edge to edge (they touch on one axis and overlap on the other); a box drawn on
-            // top of another one, or its shadow offset by a few units, overlaps on both and is another panel.
-            constexpr float kTouch = 1.5f;
-            for (size_t i = 0; i < panelSlots.size(); ++i)
-                for (size_t j = i + 1; j < panelSlots.size(); ++j)
-                {
-                    const auto &a = drawBox[static_cast<size_t>(panelSlots[i])], &b = drawBox[static_cast<size_t>(panelSlots[j])];
-                    const float overlapX = std::min(a[1], b[1]) - std::max(a[0], b[0]);
-                    const float overlapY = std::min(a[3], b[3]) - std::max(a[2], b[2]);
-                    if (overlapX >= -kTouch && overlapY >= -kTouch && (overlapX <= kTouch || overlapY <= kTouch))
-                        panelRoot[static_cast<size_t>(find(static_cast<int32_t>(i)))] = find(static_cast<int32_t>(j));
-                }
             static std::vector<int32_t> rootPanel;
-            rootPanel.assign(panelSlots.size(), -1);
-            for (size_t i = 0; i < panelSlots.size(); ++i)
-            {
-                const int32_t root = find(static_cast<int32_t>(i));
-                const auto &box = drawBox[static_cast<size_t>(panelSlots[i])];
-                int32_t &panel = rootPanel[static_cast<size_t>(root)];
-                if (panel < 0)
-                {
-                    stripPanels.push_back({layerTextures[textureIndex].z, box[0], box[1], box[2], box[3], false});
-                    panel = static_cast<int32_t>(stripPanels.size() - 1);
-                }
-                StripPanel &group = stripPanels[static_cast<size_t>(panel)];
-                group.x0 = std::min(group.x0, box[0]); group.x1 = std::max(group.x1, box[1]);
-                group.y0 = std::min(group.y0, box[2]); group.y1 = std::max(group.y1, box[3]);
-                drawStripPanel[static_cast<size_t>(panelSlots[i])] = panel;
-            }
-            for (size_t i = 0; i < rootPanel.size(); ++i)
-                if (rootPanel[i] >= 0)
-                {
-                    StripPanel &group = stripPanels[static_cast<size_t>(rootPanel[i])];
-                    group.spanning = group.x0 >= -0.5f && group.x0 <= 0.15f * 640.0f && group.x1 >= 0.85f * 640.0f && group.x1 <= 640.5f;
-                }
+            p3fes_panels::appendPanels(texture.z, panelSlots, drawBox,
+                                       panelRoot, rootPanel, stripPanels, drawStripPanel);
         }
         for (const StripPanel &panel : stripPanels)
             if (panel.spanning)
@@ -1929,16 +2389,90 @@ bool renderHostFrame()
         menuFrame = polygonBackdrop;
         for (const LayerTexture &texture : layerTextures)
             menuFrame = menuFrame || (texture.opaqueArea >= 0.7f * 640.0f * 448.0f && texture.opaqueLargest >= 0.3f * 640.0f * 448.0f && texture.x0 <= 0.15f * 640.0f && texture.x1 >= 0.85f * 640.0f);
+        // A completed fade is as solid as the backdrop of the save screen, but only the corners of the HUD stay in front
+        // of it (the date while a room loads). A menu puts something in the middle. Treated as a menu, the date fell
+        // apart: its pieces that touch the edge were extended to it and the others stayed centred.
+        const auto middleInUse = [&](size_t after) {
+            for (size_t slot = after + 1u; slot < frame.draws.size(); ++slot)
+                if (drawLayer[slot] >= 0 && drawGroup[slot] != p3fes_hud::kMessage /* a dialogue on the empty screen is no menu */ && drawBox[slot][0] < 440.0f && drawBox[slot][1] > 200.0f &&
+                    drawBox[slot][2] < 380.0f && drawBox[slot][3] > 150.0f)
+                    return true;
+            return false;
+        };
         for (const ScreenLayer &layer : layers) // a flat solid backdrop (the save screen); a fade is not solid until it is complete
-            menuFrame = menuFrame || (layer.untexturedSolidArea >= 0.7f * 640.0f * 448.0f && layer.untexturedSolidLargest >= 0.3f * 640.0f * 448.0f && layer.untexturedX0 <= 0.15f * 640.0f && layer.untexturedX1 >= 0.85f * 640.0f);
+            menuFrame = menuFrame || (layer.untexturedSolidArea >= 0.7f * 640.0f * 448.0f && layer.untexturedSolidLargest >= 0.3f * 640.0f * 448.0f && layer.untexturedX0 <= 0.15f * 640.0f && layer.untexturedX1 >= 0.85f * 640.0f &&
+                                       middleInUse(layer.lastSolidSlot));
+        if (menuFrame && grouped && byOwner)
+        {
+            grouped = false;
+            anyMixed = polygonBackdrop = menuFrame = false;
+            backdropFrom = backdropTo = 0u;
+            layers.clear();
+            layerTextures.clear();
+            layerKeys.clear();
+            layerTextureTable.assign(1024, -1);
+            goto prepass;
+        }
         for (ScreenLayer &layer : layers)
         {
             const bool left = layer.x0 <= 0.5f, right = layer.x1 >= layer.width - 0.5f;
-            layer.mixed = menuFrame || (left && right);
+            // the layer of the fight's panels holds the command wheel, names and bars: always several elements
+            // A dialogue box keeps the rules for its panel, whatever touches the edges meanwhile. As clusters, the letters of a
+            // long name fell apart ("Kenji Tomoch     ika").
+            // That holds over a menu's picture as well: judged as part of it, the box shrank to 4:3 whenever a screen such
+            // as the card draw came up behind it.
+            const bool dialogue = layer.hasStrip && layer.group == p3fes_hud::kMessage;
+            layer.mixed = ((menuFrame || (left && right)) && !dialogue) || layer.group == p3fes_hud::kFight;
             anyMixed = anyMixed || layer.mixed;
         }
         drawMenu.assign(frame.draws.size(), kMenuNone);
+        for (const int32_t slot : hazeSlots) // its place comes from the widened camera
+            drawMenu[static_cast<size_t>(slot)] = static_cast<uint8_t>(Renderer::ScreenPlacement::Stretch);
+        for (const auto &[slot, place] : fixedSlots)
+            drawMenu[static_cast<size_t>(slot)] = place;
+        // The map as a whole: on its side of the screen, whatever covers the screen meanwhile
+        float mapX0 = 1e9f, mapX1 = -1e9f;
+        for (size_t slot = 0; slot < frame.draws.size(); ++slot)
+            if (drawGroup[slot] == p3fes_hud::kMap && drawLayer[slot] >= 0)
+            {
+                mapX0 = std::min(mapX0, drawBox[slot][0]);
+                mapX1 = std::max(mapX1, drawBox[slot][1]);
+            }
+        if (mapX0 < mapX1 && mapX1 < 400.0f)
+            for (size_t slot = 0; slot < frame.draws.size(); ++slot)
+                if (drawGroup[slot] == p3fes_hud::kMap && drawLayer[slot] >= 0)
+                    drawMenu[slot] = static_cast<uint8_t>(Renderer::ScreenPlacement::Left);
+        // The HELP window (p3fes_screen_panels.h): placed as one element. By its layer it touched both edges, became a
+        // "mixed" one unless a strip was found in it, and the upper triangle stayed where a 4:3 screen starts.
+        const auto messageDraw = [&](size_t slot) -> const ScreenDraw * {
+            return drawGroup[slot] == p3fes_hud::kMessage && drawLayer[slot] >= 0 ? std::get_if<ScreenDraw>(&frame.draws[slot]) : nullptr;
+        };
+        bool help = false;
+        for (size_t slot = 0; slot < frame.draws.size() && !help; ++slot)
+            if (const ScreenDraw *screen = messageDraw(slot))
+                help = p3fes_panels::isHelpCorner(drawBox[slot], screen->vertices.size(), !screen->textureName.empty());
+        for (size_t slot = 0; help && slot < frame.draws.size(); ++slot)
+            if (const ScreenDraw *screen = messageDraw(slot))
+            {
+                const p3fes_panels::Side side = p3fes_panels::helpSide(drawBox[slot], screen->vertices.size(), !screen->textureName.empty(), screen->sourceWidth);
+                drawMenu[slot] = static_cast<uint8_t>(side == p3fes_panels::Side::Left ? Renderer::ScreenPlacement::Left :
+                    side == p3fes_panels::Side::Right ? Renderer::ScreenPlacement::Right : Renderer::ScreenPlacement::Stretch);
+            }
     }
+    // Sprites that follow the 3-D world (light and glow quads): a small texture magnified several times, or a
+    // render target.
+    const auto isWorldSprite = [&](const ScreenDraw &screen, size_t slot) {
+        if (screen.textureName.compare(0, 3, "rt.") == 0)
+            return true;
+        const TextureDefinition *definition = screen.textureName.empty() ? nullptr : findHostTexture(screen.textureName);
+        return definition && definition->texture.width >= 2u && definition->texture.height >= 2u &&
+               (drawBox[slot][1] - drawBox[slot][0]) >= 4.0f * static_cast<float>(definition->texture.width) &&
+               (drawBox[slot][3] - drawBox[slot][2]) >= 4.0f * static_cast<float>(definition->texture.height);
+    };
+    // A digit, weekday or moon of the calendar. Its two bars and its shades are higher or have no texture.
+    const auto calendarPiece = [&](const ScreenDraw &screen, size_t slot) {
+        return slot < drawGroup.size() && drawGroup[slot] == p3fes_hud::kCalendar && !screen.textureName.empty() && drawBox[slot][3] - drawBox[slot][2] < 40.0f;
+    };
     // Mixed layers, draw by draw (after the texture index exists: the flat-edge test reads texels).
     const auto classifyMixedDraws = [&] {
         using Placement = Renderer::ScreenPlacement;
@@ -1948,9 +2482,9 @@ bool renderHostFrame()
         // lettering are not flat and are pinned to the edge instead.
         const auto flatEdge = [&](const ScreenDraw &screen, bool left) {
             const auto &v = screen.vertices;
-            if (v.size() != 6u || screen.lines) return false;
+            if (v.size() != 6u || screen.lines || screen.halves) return false;
             const TextureDefinition *definition = screen.textureName.empty() ? nullptr : findHostTexture(screen.textureName);
-            if (!screen.textureName.empty() && (!definition || definition->texture.rgba.size() < 4u)) return false;
+            if (!screen.textureName.empty() && (!definition || !definition->texture.complete())) return false;
             float xl = v[0].x, xr = v[0].x, yt = v[0].y, yb = v[0].y;
             for (const ScreenVertex &p : v)
             {
@@ -1974,7 +2508,7 @@ bool renderHostFrame()
             const float edgeU = uL + (edge - xl) / (xr - xl) * (uR - uL);
             const TextureData &tex = definition->texture;
             const int w = static_cast<int>(tex.width), h = static_cast<int>(tex.height);
-            if (w <= 0 || h <= 0 || tex.rgba.size() < static_cast<size_t>(w) * h * 4u) return false;
+            if (w <= 0 || h <= 0 || !tex.complete()) return false;
             // Repeating the edge column is invisible when the texels next to it, further inside, are the same
             // (a bar's rows may differ from each other: its top and bottom edges are soft).
             const int px = std::clamp(static_cast<int>(edgeU * w + (left ? 0.5f : -0.5f)), 0, w - 1);
@@ -1989,9 +2523,9 @@ bool renderHostFrame()
             {
                 const float t = (s + 0.5f) / 8.0f;
                 const int py = std::clamp(static_cast<int>((vTop + (vBottom - vTop) * t) * h), 0, h - 1);
-                const uint8_t *edgeTexel = &tex.rgba[(static_cast<size_t>(py) * w + px) * 4u];
+                const uint8_t *edgeTexel = tex.pixel(static_cast<size_t>(py) * w + px);
                 const int pxIn = std::clamp(px + inward * step, 0, w - 1);
-                const uint8_t *inner = &tex.rgba[(static_cast<size_t>(py) * w + pxIn) * 4u];
+                const uint8_t *inner = tex.pixel(static_cast<size_t>(py) * w + pxIn);
                 if (edgeTexel[3] < 24 && inner[3] < 24) continue; // two transparent texels are the same whatever their colour
                 for (int c = 0; c < 4; ++c)
                     worst = std::max(worst, std::abs(static_cast<int>(edgeTexel[c]) - static_cast<int>(inner[c])));
@@ -2020,7 +2554,7 @@ bool renderHostFrame()
             for (size_t slot = 0; slot < frame.draws.size() && pieces.size() <= kMaxPieces; ++slot)
             {
                 const auto *screen = std::get_if<ScreenDraw>(&frame.draws[slot]);
-                if (!screen || screen->lines || screen->vertices.size() != 6u || screen->textureName.empty() || drawLayer[slot] < 0 ||
+                if (!screen || screen->lines || screen->halves || screen->vertices.size() != 6u || screen->textureName.empty() || drawLayer[slot] < 0 ||
                     !layers[static_cast<size_t>(drawLayer[slot])].mixed)
                     continue;
                 const auto &v = screen->vertices;
@@ -2078,6 +2612,23 @@ bool renderHostFrame()
                 }
             }
         }
+        // A glow in the 3-D world made of two quads of the same box: a small texture written to alpha only, then light
+        // added through that alpha. The rules below placed the untextured second quad with the backdrops and the first
+        // one with the HUD, so light fell beside its mask as a pale rectangle (the Priestess calling her helpers).
+        static const bool pairGlows = [] { const char *v = std::getenv("P3FES_WS_GLOW_PAIRS"); return !v || *v != '0'; }();
+        if (!menuFrame && pairGlows)
+            for (size_t slot = 0; slot + 1u < frame.draws.size(); ++slot)
+            {
+                const auto *mask = std::get_if<ScreenDraw>(&frame.draws[slot]);
+                const auto *light = std::get_if<ScreenDraw>(&frame.draws[slot + 1u]);
+                if (!mask || !light || !mask->state.alphaOnlyWrite || light->state.blend != ScreenBlend::DestinationAlphaAdditive ||
+                    mask->textureName.empty() || !light->textureName.empty() || mask->vertices.empty() || light->vertices.empty() ||
+                    drawLayer[slot] < 0 || drawLayer[slot + 1u] < 0)
+                    continue;
+                const auto &a = drawBox[slot], &b = drawBox[slot + 1u];
+                if (std::fabs(a[0] - b[0]) < 0.1f && std::fabs(a[1] - b[1]) < 0.1f && std::fabs(a[2] - b[2]) < 0.1f && std::fabs(a[3] - b[3]) < 0.1f)
+                    drawMenu[slot] = drawMenu[slot + 1u] = static_cast<uint8_t>(Placement::Stretch);
+            }
         for (size_t slot = 0; slot < frame.draws.size(); ++slot)
         {
             const auto *screen = std::get_if<ScreenDraw>(&frame.draws[slot]);
@@ -2100,21 +2651,21 @@ bool renderHostFrame()
                 placement = Placement::Stretch;
             else if (x0 <= 0.02f * sw && x1 >= 0.98f * sw) // a strip across the whole screen, edge to edge (its end caps may sit a few units in)
                 placement = Placement::Stretch;
+            else if (!menuFrame && layer.group == p3fes_hud::kFight && !texture) // the bar behind the help line: it touches the command wheel
+                placement = Placement::Stretch;
             else if (!menuFrame)
             {
                 // HUD: placed by cluster below, except the sprites that follow the 3-D world (light and glow
                 // quads: a small texture magnified several times, or a render target), whose positions were
                 // projected with the widened camera: they move with the stretched picture.
-                bool worldSprite = screen->textureName.compare(0, 3, "rt.") == 0;
-                if (!worldSprite && !screen->textureName.empty())
-                    if (const TextureDefinition *definition = findHostTexture(screen->textureName))
-                        if (definition->texture.width >= 2u && definition->texture.height >= 2u)
-                            worldSprite = (x1 - x0) >= 4.0f * static_cast<float>(definition->texture.width) &&
-                                          (drawBox[slot][3] - drawBox[slot][2]) >= 4.0f * static_cast<float>(definition->texture.height);
-                if (worldSprite)
+                if (isWorldSprite(*screen, slot))
                     drawMenu[slot] = static_cast<uint8_t>(Placement::Stretch);
                 continue;
             }
+            else if (calendarPiece(*screen, slot)) // the days slide by as one row: a digit that reaches an edge stays with the others
+                placement = Placement::Centre;
+            else if (menuFrame && drawGroup[slot] == p3fes_hud::kCalendar && texture) // both pieces of a bar, so that no seam shows while it fades
+                placement = Placement::Stretch;
             else if (x1 > 0.5f && x0 < sw - 0.5f)
             {
                 if (x0 <= 0.5f) // touches or overhangs the left edge
@@ -2144,7 +2695,7 @@ bool renderHostFrame()
             for (size_t slot = 0; slot < frame.draws.size(); ++slot)
                 if (drawLayer[slot] == static_cast<int32_t>(layerIndex) && drawMenu[slot] == kMenuNone)
                     panelSlots.push_back(static_cast<int32_t>(slot));
-            if (panelSlots.empty() || panelSlots.size() > 512u)
+            if (panelSlots.empty() || tooMany(panelSlots, 512u))
                 continue;
             panelRoot.resize(panelSlots.size());
             for (size_t i = 0; i < panelRoot.size(); ++i)
@@ -2155,11 +2706,17 @@ bool renderHostFrame()
                 return i;
             };
             constexpr float kJoin = 6.0f;
+            // A menu has 300 pieces, which makes 45,000 pairs: compared on a compact copy.
+            static std::vector<std::array<float, 4>> boxes;
+            boxes.resize(panelSlots.size());
+            for (size_t i = 0; i < panelSlots.size(); ++i)
+                for (size_t k = 0; k < 4u; ++k)
+                    boxes[i][k] = drawBox[static_cast<size_t>(panelSlots[i])][k];
             for (size_t i = 0; i < panelSlots.size(); ++i)
                 for (size_t j = i + 1; j < panelSlots.size(); ++j)
                 {
-                    const auto &a = drawBox[static_cast<size_t>(panelSlots[i])], &b = drawBox[static_cast<size_t>(panelSlots[j])];
-                    if (a[0] <= b[1] + kJoin && b[0] <= a[1] + kJoin && a[2] <= b[3] + kJoin && b[2] <= a[3] + kJoin)
+                    const std::array<float, 4> &a = boxes[i], &b = boxes[j];
+                    if ((a[0] <= b[1] + kJoin) & (b[0] <= a[1] + kJoin) & (a[2] <= b[3] + kJoin) & (b[2] <= a[3] + kJoin))
                         panelRoot[static_cast<size_t>(find(static_cast<int32_t>(i)))] = find(static_cast<int32_t>(j));
                 }
             static std::vector<std::array<float, 2>> clusterX; // x0, x1 per root
@@ -2186,6 +2743,58 @@ bool renderHostFrame()
             }
         }
     };
+    // Corner elements spread over several layers (see p3fes_panels::pinCorners). Runs only when a plain layer would
+    // be centred. Dialogue layers keep their own rules. P3FES_WS_CORNERS=0 turns it off.
+    static const bool g_pinCorners = [] {
+        const char *v = std::getenv("P3FES_WS_CORNERS");
+        return !v || *v != '0';
+    }();
+    const auto pinCornerElements = [&] {
+        bool centred = false;
+        for (const ScreenLayer &layer : layers)
+        {
+            const bool compact = std::min(layer.x1, layer.width) - std::max(layer.x0, 0.0f) <= 0.6f * layer.width;
+            centred = centred || (!layer.mixed && !layer.hasStrip && !(compact && (layer.x0 <= 0.5f || layer.x1 >= layer.width - 0.5f)));
+        }
+        if (!centred)
+            return;
+        float width = 640.0f;
+        panelSlots.clear();
+        for (size_t slot = 0; slot < frame.draws.size(); ++slot)
+        {
+            if (drawLayer[slot] < 0 || drawMenu[slot] != kMenuNone)
+                continue;
+            const ScreenLayer &layer = layers[static_cast<size_t>(drawLayer[slot])];
+            const auto *screen = std::get_if<ScreenDraw>(&frame.draws[slot]);
+            if (layer.mixed || layer.hasStrip || !screen || isWorldSprite(*screen, slot))
+                continue;
+            width = layer.width;
+            panelSlots.push_back(static_cast<int32_t>(slot));
+        }
+        if (panelSlots.empty() || tooMany(panelSlots, 256u))
+            return;
+        static std::vector<std::array<float, 4>> extent;
+        static std::vector<p3fes_panels::Side> side;
+        // group by group
+        static std::vector<int32_t> part;
+        while (!panelSlots.empty())
+        {
+            const uint32_t group = drawGroup[static_cast<size_t>(panelSlots.front())];
+            part.clear();
+            size_t left = 0u;
+            for (const int32_t slot : panelSlots)
+                if (drawGroup[static_cast<size_t>(slot)] == group)
+                    part.push_back(slot);
+                else
+                    panelSlots[left++] = slot;
+            panelSlots.resize(left);
+            p3fes_panels::pinCorners(part, drawBox, width, panelRoot, extent, side);
+            for (size_t i = 0; i < part.size(); ++i)
+                if (side[i] != p3fes_panels::Side::None)
+                    drawMenu[static_cast<size_t>(part[i])] = static_cast<uint8_t>(
+                        side[i] == p3fes_panels::Side::Left ? Renderer::ScreenPlacement::Left : Renderer::ScreenPlacement::Right);
+        }
+    };
     // The placement of one screen draw and, for menu draws, which side to extend.
     struct ScreenPlace
     {
@@ -2195,6 +2804,11 @@ bool renderHostFrame()
     const auto choosePlacement = [&](const ScreenDraw &screen, size_t slot) {
         using Placement = Renderer::ScreenPlacement;
         ScreenPlace result;
+        if (screen.pinnedRight)
+        {
+            result.placement = Placement::Right;
+            return result;
+        }
         if (slot < drawMenu.size() && drawMenu[slot] != kMenuNone)
         {
             result.placement = static_cast<Placement>(drawMenu[slot] & kMenuPlacementMask);
@@ -2210,12 +2824,15 @@ bool renderHostFrame()
             // Only a compact layer is a corner element (location banner, date panel).
             const float visible = std::min(layer.x1, layer.width) - std::max(layer.x0, 0.0f);
             const bool compact = visible <= 0.6f * layer.width;
-            if (left && right)
+            const bool dialogue = layer.hasStrip && layer.group == p3fes_hud::kMessage;
+            if (left && right && !dialogue)
                 placement = Placement::Stretch;
             else if (left && compact)
                 placement = Placement::Left;
             else if (right && compact)
                 placement = Placement::Right;
+            else if (left && layer.group == p3fes_hud::kMessage && layer.x0 < -0.5f && !dialogue)
+                placement = Placement::Left; // the banner of the navigator comes in from the left edge
             else if (layer.hasStrip)
             {
                 // A wide panel with content on it (the dialogue box): the panel's own
@@ -2231,13 +2848,15 @@ bool renderHostFrame()
                     x0 = std::min(x0, v.x); x1 = std::max(x1, v.x);
                     y0 = std::min(y0, v.y); y1 = std::max(y1, v.y);
                 }
-                bool inLoosePanel = false;
-                if (piece < 0)
-                    for (const StripPanel &panel : stripPanels)
-                        if (!panel.spanning && panel.z == layer.z && 0.5f * (x0 + x1) >= panel.x0 && 0.5f * (x0 + x1) <= panel.x1 &&
-                            0.5f * (y0 + y1) >= panel.y0 && 0.5f * (y0 + y1) <= panel.y1)
-                            inLoosePanel = true;
-                if (piece >= 0 && stripPanels[static_cast<size_t>(piece)].spanning)
+                bool inLoosePanel = piece < 0 && x1 <= layer.width + 0.5f &&
+                    p3fes_panels::insideLoosePanel(stripPanels, layer.z, {x0, x1, y0, y1}, static_cast<int32_t>(slot));
+                // A choice box may reach down over the name in the message box: a line of letters belongs where its first one is.
+                if (inLoosePanel)
+                {
+                    const size_t first = p3fes_panels::startOfLine(drawBox, drawLayer, slot);
+                    inLoosePanel = first == slot || p3fes_panels::insideLoosePanel(stripPanels, layer.z, drawBox[first], static_cast<int32_t>(first));
+                }
+                if (piece >= 0 && (stripPanels[static_cast<size_t>(piece)].spanning || p3fes_panels::smallOnBox(stripPanels, stripPanels[static_cast<size_t>(piece)])))
                     placement = Placement::Stretch;
                 else if (piece >= 0 || inLoosePanel)
                     placement = Placement::Centre;
@@ -2306,8 +2925,18 @@ bool renderHostFrame()
     const uint64_t textureUploadsBefore = g_textureUploads;
 #endif
     buildHostTextureIndex();
+    const bool hdOn = p3fes_hd_textures::available() && p3fes_hd_textures::on();
+    if (p3fes_hd_textures::available())
+    {
+        p3fes_hd_textures::update(*g_renderer);
+        g_renderer->setHdForScreen(false);
+    }
+    if (p3fes_hd_textures::dumping())
+        noteTextureUses(frame, [&](size_t slot) { return std::find(hazeSlots.begin(), hazeSlots.end(), static_cast<int32_t>(slot)) != hazeSlots.end(); });
     if (widescreen == 2 && anyMixed)
         classifyMixedDraws();
+    if (widescreen == 2 && !menuFrame && g_pinCorners)
+        pinCornerElements();
     if (diag.dump)
     {
         static const char *const kNames[] = {"centre", "left", "right", "stretch", "wide"};
@@ -2325,7 +2954,8 @@ bool renderHostFrame()
                          anyMixed ? 1 : 0);
     }
     for (const TextureDefinition *definition : g_hostTextureList)
-        ensureTexture(definition->texture.name);
+        if (!stillReady(*definition))
+            ensureTexture(definition->texture.name);
 #if defined(PS2X_P3FES_FRAME_TRACE)
     if (traceFrame)
         p3fes_frame_trace::texturePreload(traceHandle,
@@ -2345,10 +2975,21 @@ bool renderHostFrame()
 #endif
     bool inTarget = false;
     size_t drawSlot = rangeBegin - 1u;
+    // Draws of the same small mesh one after the other go to the renderer as a group (Renderer::beginCopies).
+    constexpr size_t kFewestCopies = 6u;
+    size_t groupChecked = 0u, groupEnd = 0u; // draws up to groupChecked are known to start no group
+    struct Group
+    {
+        bool open = false;
+        ~Group() { end(); }
+        void end() { if (open) g_renderer->endCopies(); open = false; }
+    } group;
     for (size_t rangeIndex = rangeBegin; rangeIndex < frame.draws.size() && rangeIndex < rangeEnd; ++rangeIndex)
     {
         const Draw &draw = frame.draws[rangeIndex];
         ++drawSlot;
+        if (group.open && rangeIndex >= groupEnd)
+            group.end();
         if (const auto *target = std::get_if<TargetDraw>(&draw))
         {
             if (targetPass)
@@ -2385,20 +3026,7 @@ bool renderHostFrame()
             const SharedMeshDraw *shared = mesh ? nullptr : &std::get<SharedMeshDraw>(draw);
             const MeshId meshId = mesh ? mesh->id : shared->id;
             ++g_lastFrameMeshes;
-            // P3FES_SKIP_MESH=<hex id>[,<hex id>...]: leave those meshes out (to find which draw paints what).
-            static const std::vector<MeshId> skipped = [] {
-                std::vector<MeshId> ids;
-                if (const char *list = std::getenv("P3FES_SKIP_MESH"))
-                    for (const char *cursor = list; *cursor;)
-                    {
-                        char *end = nullptr;
-                        const unsigned long long id = std::strtoull(cursor, &end, 16);
-                        if (end == cursor) break;
-                        ids.push_back(id);
-                        cursor = *end == ',' ? end + 1 : end;
-                    }
-                return ids;
-            }();
+            static const std::vector<MeshId> &skipped = skippedMeshes();
             if (!skipped.empty() && std::find(skipped.begin(), skipped.end(), meshId) != skipped.end())
                 continue;
             if (timing) ++g_timing.meshDraws;
@@ -2408,12 +3036,26 @@ bool renderHostFrame()
 #if defined(PS2X_P3FES_FRAME_TRACE)
             if (traceDraw) submitStartNs = p3fes_frame_trace::nowNs();
 #endif
+            if (meshReady && shared && !group.open && rangeIndex >= groupChecked)
+            {
+                size_t end = rangeIndex;
+                for (; end < frame.draws.size() && end < rangeEnd; ++end)
+                    if (const auto *next = std::get_if<SharedMeshDraw>(&frame.draws[end]); !next || next->id != meshId || !next->palette.empty())
+                        break;
+                groupChecked = end;
+                if (end >= rangeIndex + kFewestCopies)
+                {
+                    g_renderer->beginCopies(meshId, end - rangeIndex);
+                    group.open = true;
+                    groupEnd = end;
+                }
+            }
             if (meshReady)
             {
                 uint64_t meshPatchedUs = meshEnsuredUs;
                 if (mesh)
                     g_renderer->drawMesh(mesh->id, mesh->model, mesh->state);
-                else if (shared->colorCount)
+                else if (shared->colorCount || !shared->palette.empty() || shared->light || shared->uv)
                 {
                     // retained state with this draw's own material colours: patch a copy (host thread only)
                     static MeshDrawState patched;
@@ -2435,8 +3077,20 @@ bool renderHostFrame()
                     }
                     for (uint32_t i = 0; i < shared->colorCount && i < patched.materialColors.size(); ++i)
                         std::memcpy(patched.materialColors[i].data(), &shared->colorOverride[i], 4);
+                    if (shared->light)
+                    {
+                        shared->light->applyTo(patched);
+                        patchedFrom = nullptr;
+                    }
+                    if (shared->uv)
+                    {
+                        patched.materialUvTransforms = *shared->uv;
+                        patchedFrom = nullptr;
+                    }
                     if (timing) { meshPatchedUs = nowUs(); g_timing.meshPatch += meshPatchedUs - meshEnsuredUs; }
+                    patched.skinPalette.swap(shared->palette);
                     g_renderer->drawMesh(shared->id, shared->model, patched);
+                    patched.skinPalette.swap(shared->palette);
                 }
                 else
                     g_renderer->drawMesh(shared->id, shared->model, *shared->state);
@@ -2511,6 +3165,8 @@ bool renderHostFrame()
             if (traceDraw) submitStartNs = p3fes_frame_trace::nowNs();
 #endif
             uint64_t placedUs = ensuredUs;
+            if (hdOn && !targetPass)
+                chooseHd(*screen, !hazeSlots.empty() && std::find(hazeSlots.begin(), hazeSlots.end(), static_cast<int32_t>(drawSlot)) != hazeSlots.end());
             if (textureReady)
             {
                 if (widescreen == 2 && !targetPass) placeScreenDraw(*screen, drawSlot);
@@ -2518,6 +3174,17 @@ bool renderHostFrame()
                 if (screen->lines)
                     g_renderer->drawScreenLines(screen->vertices, screen->sourceWidth, screen->sourceHeight,
                                                 screen->textureName, screen->state);
+                else if (widescreen == 2 && !targetPass && calendarPiece(*screen, drawSlot) &&
+                         (drawBox[drawSlot][0] < 24.0f || drawBox[drawSlot][1] > screen->sourceWidth - 24.0f))
+                {
+                    // Where a 4:3 screen ends there is more picture here: the days fade there instead of being cut.
+                    static std::vector<ScreenVertex> faded;
+                    faded = screen->vertices;
+                    for (ScreenVertex &v : faded)
+                        v.color[3] = static_cast<uint8_t>(static_cast<float>(v.color[3]) *
+                                                          std::clamp(std::min(v.x, screen->sourceWidth - v.x) / 24.0f, 0.0f, 1.0f));
+                    g_renderer->drawScreenTriangles(faded, screen->sourceWidth, screen->sourceHeight, screen->textureName, screen->state);
+                }
                 else
                     g_renderer->drawScreenTriangles(screen->vertices, screen->sourceWidth, screen->sourceHeight,
                                                     screen->textureName, screen->state);
@@ -2608,6 +3275,9 @@ bool renderHostFrame()
 #if defined(PS2X_P3FES_FRAME_TRACE)
     const uint64_t endFrameStartNs = traceFrame ? p3fes_frame_trace::nowNs() : 0u;
 #endif
+#if defined(PLATFORM_VITA)
+    ps2x_vita_pace_tag(frame.release); // the swap below shows the picture of this game frame (raylib_vita.cpp, pace110)
+#endif
     g_renderer->endFrame();
     lap(g_timing.endFrame);
 #if defined(PS2X_P3FES_FRAME_TRACE)
@@ -2615,16 +3285,20 @@ bool renderHostFrame()
         ? p3fes_frame_trace::nowNs() - endFrameStartNs : 0u;
 #endif
     ++g_presentedFrames;
+    const uint64_t lateSequence = frame.sequence;
     if (diag.capture) finishCapture();
     // Hand the drawn states (and their vectors' storage) back to the producer: it picks them up in
     // one lock at the next beginFrame instead of allocating per draw.
     std::vector<MeshDrawState> recycled;
+    static std::vector<std::vector<Matrix4>> palettes; // host thread
     for (Draw &draw : g_hostFrame->draws)
         if (auto *mesh = std::get_if<MeshDraw>(&draw))
         {
             resetForReuse(mesh->state);
             recycled.push_back(std::move(mesh->state));
         }
+        else if (auto *shared = std::get_if<SharedMeshDraw>(&draw); shared && !shared->palette.empty())
+            palettes.emplace_back().swap(shared->palette);
         else if (auto *transient = std::get_if<TransientMeshDraw>(&draw); transient && recycleTransientStates())
         {
             resetForReuse(transient->state);
@@ -2632,6 +3306,17 @@ bool renderHostFrame()
         }
     g_hostFrame.reset();
     lap(g_timing.postFree);
+    if (!palettes.empty())
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        if (g_palettePool.empty())
+            g_palettePool.swap(palettes);
+        else
+            for (auto &palette : palettes)
+                if (g_palettePool.size() < kStatePoolLimit)
+                    g_palettePool.emplace_back().swap(palette);
+    }
+    palettes.clear();
     if (!recycled.empty())
     {
         // Pushed in one go so the lock is held for a few instructions (the vector's storage is the host's).
@@ -2658,7 +3343,21 @@ bool renderHostFrame()
     if (timing)
     {
         ++g_timing.frames;
-        g_timing.total += nowUs() - timingStart;
+        const uint64_t endUs = nowUs();
+        g_timing.total += endUs - timingStart;
+        // A picture that came late, with what this thread did for it (ms): `waited` is the time before the game had one ready.
+        if (const uint64_t gap = endUs - lastPictureUs; lastPictureUs != 0u && gap > 45000u && gap < 5000000u)
+        {
+            const HostTiming &a = timingBefore, &b = g_timing;
+            const auto ms = [](uint64_t from, uint64_t to) { return static_cast<double>(to - from) / 1000.0; };
+            std::fprintf(stderr, "[late-picture] seq=%llu gap=%.1f waited=%.1f prepass=%.1f preload=%.1f targets=%.1f begin=%.1f meshes=%.1f(%u, ensure %.1f) screen=%.1f(%u, ensure %.1f) end=%.1f post=%.1f uploads=%llu\n",
+                         static_cast<unsigned long long>(lateSequence), ms(lastPictureUs, endUs), timingStart > lastPictureUs ? ms(lastPictureUs, timingStart) : 0.0,
+                         ms(a.prepass, b.prepass), ms(a.preload, b.preload), ms(a.targets, b.targets), ms(a.beginFrame, b.beginFrame), ms(a.meshes, b.meshes),
+                         b.meshDraws - a.meshDraws, ms(a.meshEnsure, b.meshEnsure), ms(a.screenEnsure + a.screenPlace + a.screenDraw, b.screenEnsure + b.screenPlace + b.screenDraw),
+                         b.screenDraws - a.screenDraws, ms(a.screenEnsure, b.screenEnsure), ms(a.endFrame, b.endFrame), ms(a.post, b.post),
+                         static_cast<unsigned long long>(g_textureUploads - uploadsBefore));
+        }
+        lastPictureUs = endUs;
     }
     reportResources();
     // P3FES_PRESENT_STATS=1: every 10 s, from this (host) thread, how many game frames were

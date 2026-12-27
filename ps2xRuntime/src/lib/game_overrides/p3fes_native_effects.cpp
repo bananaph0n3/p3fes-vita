@@ -1,4 +1,6 @@
 #include "p3fes_native_effects.h"
+#include "p3fes_guest_frame.h"
+#include "p3fes_rw_matrix_math.h"
 
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
@@ -445,12 +447,16 @@ namespace p3fes_native_effects
             return _mm_cvtepi32_ps(_mm_set_epi32(static_cast<int>((w >> 24) & 0xFFu), static_cast<int>((w >> 16) & 0xFFu),
                                                  static_cast<int>((w >> 8) & 0xFFu), static_cast<int>(w & 0xFFu)));
         }
-        inline uint32_t packColor(__m128 v)
+        inline __m128i wholeColor(__m128 v)
         {
             const __m128 src = _mm_mul_ps(v, _mm_set1_ps(1.0f));
             const __m128i positiveOverflow = _mm_andnot_si128(_mm_srai_epi32(_mm_castps_si128(src), 31),
                                                               _mm_castps_si128(_mm_cmpnlt_ps(src, _mm_set1_ps(2147483648.0f))));
-            const __m128i r = _mm_xor_si128(_mm_cvttps_epi32(src), positiveOverflow);
+            return _mm_xor_si128(_mm_cvttps_epi32(src), positiveOverflow);
+        }
+        inline uint32_t packColor(__m128 v)
+        {
+            const __m128i r = wholeColor(v);
             const __m128i zero = _mm_setzero_si128();
             return static_cast<uint32_t>(_mm_cvtsi128_si32(PS2_PPACB(zero, PS2_PPACH(zero, r))));
         }
@@ -2652,7 +2658,7 @@ namespace p3fes_native_effects
         }
 
 
-        // ---- 0x3275D0, draw variant 1 without local space: effect particles -> the sky pipeline's vertex streams ------------
+        // ---- 0x3275D0, variants 1, 2 and 4: effect particles -> the sky pipeline's vertex streams ------------
         //
         // The draw object D ([D+0x4C] = the effect's emitter block, [D+0x50] = the pipeline object, [D+0xC] = variant) is
         // drawn by 0x3275D0 through a jump table. Variant 1 with the local-space flag clear does: 0x477050 (advance the ring
@@ -2661,21 +2667,27 @@ namespace p3fes_native_effects
         // position, colour word, normalised angle (the slot's angle is written back) and size*scale are stored into the
         // four streams, 0x4747F0 (merges the flag words) and, when something was drawn, the material colour, a flag, the
         // vertex count and the draw is queued (0x323860 -> 0x321140: a singly linked list per layer). All of these
-        // callees are small and pure on guest memory, so they are inlined; nothing here calls the guest.
+        // callees are small and pure on guest memory, so they are inlined. Variant 2 adds a UV stream and
+        // per-frame tint, dimensions and angle. Its angle stays in the stream and never changes the slot.
         constexpr uint32_t kDraw = 0x003275D0u;
         SmallStats g_stDraw;
         GuestFunction g_origDraw = nullptr;
         bool g_enDraw = true;
+        unsigned long long drawEmpty, drawVariant[9], drawLocal, drawFour, drawAtlas, atlasRejected;
 
         struct DrawPlan
         {
             uint32_t D = 0u, s3 = 0u, P = 0u, s1 = 0u, s6 = 0u, B = 0u, R = 0u, M = 0u;
             uint32_t N = 0u, live = 0u;
             bool ring = false;       // 0x477050 advances the ring
+            bool local = false, four = false;
             int32_t newIdx = 0;
             bool copyEntries = false;
             uint32_t ent[9] = {};
-            uint32_t ptr[4] = {}, stride[4] = {}; // position, colour, size, angle streams
+            uint32_t ptr[5] = {}, stride[5] = {}; // position, colour, size, angle, UV
+            bool atlas = false;
+            uint32_t track = 0, rows = 0, frames = 0, texture = 0, colours = 0;
+            float dimensions[2] = {}, colourScale = 0, addStep = 0;
             uint32_t k4580 = 0u;
             uint32_t listSlot = 0u;
             uint32_t flagBits = 0u;
@@ -2696,8 +2708,10 @@ namespace p3fes_native_effects
             if (!rangeOk(pl.s3, 0x30u) || (pl.s3 & 3u) != 0u)
                 return dfail(__LINE__);
             const int32_t n = m.ri32(pl.s3 + 8u);
-            if (n <= 0 || n > 0x1000 || m.r32(pl.s3 + 0x10u) == 0u)
-                return dfail(__LINE__); // the original's early exits
+            if (!n || !m.r32(pl.s3 + 0x10u))
+                return true; // 32765C/327668 return before the variant dispatch
+            if (n < 0 || n > 0x1000)
+                return dfail(__LINE__);
             pl.N = static_cast<uint32_t>(n);
             pl.P = m.r32(pl.s3 + 0x18u);
             const uint32_t pBytes = pl.N * 0x20u;
@@ -2705,15 +2719,25 @@ namespace p3fes_native_effects
                 return dfail(__LINE__);
             uint16_t variant;
             std::memcpy(&variant, env.rdram + D + 0xCu, 2u);
-            if (variant != 1u || (m.r32(pl.s3 + 0xCu) & 1u) != 0u)
+            // The SLUS jump table maps 1/4 to 3276A0 and 2 to 327AC8.
+            pl.atlas = variant == 2;
+            if (variant != 1u && variant != 4u && !pl.atlas)
+            {
+                ++drawVariant[variant < 8 ? variant : 8];
                 return dfail(__LINE__);
+            }
+            pl.local = (m.r32(pl.s3 + 0xCu) & 1u) != 0;
+            pl.four = variant == 4;
+            if (m.r32(0x7B9270 + 4 * variant) != (pl.atlas ? 0x327AC8u : 0x3276A0u)) return false;
             const uint32_t pipe = m.r32(D + 0x50u);
             if (!rangeOk(pipe, 0x20u) || (pipe & 3u) != 0u)
                 return dfail(__LINE__);
             pl.s1 = m.r32(pipe + 0x10u);
             pl.s6 = m.r32(pl.s3 + 0x20u);
+            if (pl.local && ((pl.s6 | pl.P) & 15u)) return false;
             pl.k4580 = m.r32(gp - 0x4580u);
-            if (!rangeOk(pl.s6, 0x60u) || !rangeOk(pl.s1 + pl.k4580, 4u) || pl.s1 + pl.k4580 < pl.s1)
+            if (!rangeOk(pl.s1, 0x1cu) || (pl.s1 & 3) || !rangeOk(pl.s6, 0x60u) ||
+                !rangeOk(pl.s1 + pl.k4580, 4u) || pl.s1 + pl.k4580 < pl.s1)
                 return dfail(__LINE__);
             pl.B = m.r32(pl.s1 + pl.k4580);
             if (!rangeOk(pl.B, 0x100u) || (pl.B & 3u) != 0u)
@@ -2748,12 +2772,13 @@ namespace p3fes_native_effects
                 return m.r32(pl.B + off);
             };
             // entries land at B+0x54+0x18k, +0x5C+0x18k, +0x64+0x18k
-            static const uint32_t kMask[4] = {1u, 2u, 4u, 0x20u};
+            static const uint32_t kMask[] = {1u, 2u, 4u, 0x20u, 0x80u};
             // 0x474640 reads the stream (base, stride) pairs at descriptor+4/+8 (id 1), +0x24/+0x28 (2), +0x1C/+0x20 (4), +0x34/+0x38 (0x20);
             // the descriptor is B+0x50
-            static const uint32_t kBase[4] = {0x54u, 0x74u, 0x6Cu, 0x84u};
+            static const uint32_t kBase[] = {0x54u, 0x74u, 0x6Cu, 0x84u, 0x8Cu};
+            const int streams = pl.atlas ? 5 : 4;
             const uint32_t avail = m.r32(pl.B + 0xA8u), over = m.r32(pl.B + 0xA4u);
-            for (int i = 0; i < 4; ++i)
+            for (int i = 0; i < streams; ++i)
             {
                 // 0x474640: a stream the pipeline object does not have, or one without a base, comes back as base 0 / stride
                 // 0 and the loop of 0x3275D0 stores through it all the same (to the words at address 0); only a real one
@@ -2772,9 +2797,19 @@ namespace p3fes_native_effects
                     pl.flagBits |= 0x40000000u | kMask[i];
             }
             // live slots and their angles; the angle loops need a sane step
-            pl.f3 = m.rf(gp - 0x7EA0u);
+            pl.f3 = m.rf(gp - (pl.local ? 0x7E84u : 0x7EA0u));
             pl.f4 = m.rf(gp - 0x7E98u);
-            pl.f2 = m.rf(gp - 0x7E88u);
+            pl.f2 = m.rf(gp - (pl.local ? 0x7E80u : 0x7E88u));
+            if (pl.atlas)
+            {
+                pl.f3 = m.rf(gp - (pl.local ? 0x7E74 : 0x7E7C));
+                pl.f2 = m.rf(gp - (pl.local ? 0x7E70 : 0x7E78));
+                pl.addStep = m.rf(gp - 0x7E74);
+                pl.colourScale = m.rf(gp - 0x7EA4);
+                if (!(pl.addStep >= 1 && pl.addStep <= 8192 && pl.colourScale > 0 && pl.colourScale <= 1))
+                    return false;
+            }
+            if (!(pl.f2 >= -8192.f && pl.f2 <= pl.f4 && pl.f4 <= 8192.f)) return false;
             const uint32_t stepBits = fbits(pl.f3);
             if (stepBits < 0x3F800000u || stepBits > 0x46000000u) // 1.0 .. 8192.0
                 return dfail(__LINE__);
@@ -2793,7 +2828,7 @@ namespace p3fes_native_effects
             struct Rg { uint32_t a, n; };
             // (R is only read before the first stream store, exactly as in the original: no entry for it)
             Rg avoid[6] = {{pl.P, pBytes}, {D, 0x60u}, {pl.s3, 0x30u}, {pl.s6, 0x60u}, {pl.B, 0x100u}, {pl.s1 + pl.k4580, 4u}};
-            for (int i = 0; i < 4; ++i)
+            for (int i = 0; i < streams; ++i)
             {
                 if (pl.ptr[i] == 0u)
                     continue; // the stores land on the words at address 0 (stride 0): nothing else is touched
@@ -2806,11 +2841,22 @@ namespace p3fes_native_effects
                     if (overlap(pl.ptr[i], len, r.a, r.n))
                         return dfail(__LINE__);
             }
-            // streams at address 0 must not alias the data the loop reads either
+            if (pl.local || pl.four || pl.atlas)
+            {
+                for (int k = 0; k < 6; ++k)
+                {
+                    if (k != 4 && overlap(pl.B, 0x100, avoid[k].a, avoid[k].n)) return false;
+                    if (pl.ring && overlap(pl.R+0xe4,4,avoid[k].a,avoid[k].n)) return false;
+                }
+                if (overlap(pl.B, 0x100, pipe, 0x20) ||
+                    overlap(pl.P, pBytes, pl.s6, 0x60) || overlap(pl.P, pBytes, D, 0x60) ||
+                    overlap(pl.P, pBytes, pipe, 0x20) || overlap(pl.P, pBytes, pl.s3, 0x30)) return false;
+            }
+            // Streams at address zero must not alias the loop inputs either.
             for (const Rg &r : avoid)
                 if (overlap(0u, 16u, r.a, r.n))
                     return dfail(__LINE__);
-            if (live != 0u)
+            if (live != 0u || pl.atlas)
             {
                 const uint32_t v = m.r32(pl.s1 + 0x18u);
                 if (!rangeOk(v, 0x24u) || (v & 3u) != 0u)
@@ -2828,12 +2874,60 @@ namespace p3fes_native_effects
                     overlap(pl.M + 4u, 4u, pl.listSlot, 4u) || overlap(pl.M, 8u, pl.B, 0x100u) ||
                     overlap(pl.listSlot, 4u, pl.B, 0x100u))
                     return dfail(__LINE__);
-                for (int i = 0; i < 4; ++i)
+                for (int i = 0; i < streams; ++i)
                     if (pl.ptr[i] != 0u && (overlap(pl.ptr[i], pl.stride[i] * live + 16u, pl.M, 8u) || overlap(pl.ptr[i], pl.stride[i] * live + 16u, pl.listSlot, 4u) ||
                         overlap(pl.ptr[i], pl.stride[i] * live + 16u, node, 0x20u)))
                         return dfail(__LINE__);
                 if (overlap(0u, 16u, pl.M, 8u) || overlap(0u, 16u, pl.listSlot, 4u) || overlap(0u, 16u, node, 0x20u))
                     return dfail(__LINE__);
+                if (pl.atlas)
+                {
+                    // 322D40 selects age % count on each track. 322D10 samples
+                    // the first and consumes its one tick. Support one track,
+                    // one raster and bindings which cannot destroy a texture.
+                    Rg regions[10];
+                    unsigned used = 0;
+                    auto region = [&](uint32_t a, uint32_t n) {
+                        if (used == 10 || a < 0x1000 || (a & 3) || !rangeOk(a, n)) return false;
+                        for (auto r : avoid)
+                            if (overlap(a, n, r.a, r.n)) return false;
+                        for (unsigned j = 0; j < used; ++j)
+                            if (overlap(a, n, regions[j].a, regions[j].n)) return false;
+                        for (int j = 0; j < streams; ++j)
+                            if (overlap(a, n, pl.ptr[j], pl.stride[j] * live + 16)) return false;
+                        if (overlap(a, n, pl.R + 0xe4, 4) || overlap(a, n, node, 32) || overlap(a, n, pl.listSlot, 4)) return false;
+                        regions[used++] = {a, n};
+                        return true;
+                    };
+                    uint32_t anim = m.r32(D + 0x44);
+                    if (!region(anim, 24) || m.r32(anim + 12) != 1 || !region(pl.M, 8)) return false;
+                    pl.track = m.r32(anim + 16);
+                    uint32_t dict = m.r32(anim);
+                    if (!region(pl.track, 20) || !region(dict, 24)) return false;
+                    uint32_t clip = m.r32(pl.track + 12), textures = m.r32(dict + 20);
+                    if (!region(clip, 20) || !region(textures, 4) || (m.r32(clip + 16) & 0x10000000)) return false;
+                    pl.texture = m.r32(textures);
+                    if (!region(pl.texture, 0x58) || (m.r32(pl.M) && m.r32(pl.M) != pl.texture) || m.ri32(pl.texture + 84) <= 0 ||
+                        m.ri32(pl.texture + 84) == 0x7fffffff)
+                        return false;
+                    uint32_t raster = m.r32(pl.texture);
+                    if (!region(raster, 20) || m.ri32(raster + 12) <= 0 || m.ri32(raster + 16) <= 0) return false;
+                    pl.dimensions[0] = cvtsw(m.ri32(raster + 12));
+                    pl.dimensions[1] = cvtsw(m.ri32(raster + 16));
+                    pl.rows = m.r32(pl.track + 16);
+                    pl.frames = m.r32(clip + 12);
+                    if (!pl.frames || pl.frames > 4096 || !region(pl.rows, 24 * pl.frames)) return false;
+                    if (m.r32(clip + 16) & 1)
+                    {
+                        pl.colours = m.r32(dict) + m.r32(clip + 4);
+                        if (pl.colours < m.r32(dict) || !region(pl.colours, 4 * pl.frames)) return false;
+                    }
+                    for (uint32_t j = 0; j < pl.frames; ++j)
+                    {
+                        uint32_t row = pl.rows + 24 * j;
+                        if ((m.r32(row + 16) & 0xffff) || (m.r32(row + 20) & 0x7fffffff) > 0x447a0000) return false;
+                    }
+                }
             }
             return true;
         }
@@ -2841,6 +2935,13 @@ namespace p3fes_native_effects
         void drawRun(Env &env, const DrawPlan &pl)
         {
             Mem m = env.m;
+            if (!pl.N)
+            {
+                // PEXTLB then PEXTLH expand the four colour bytes into v0.
+                uint32_t colour = m.r32(pl.D + 4);
+                env.ctx->r[2] = _mm_setr_epi32(colour & 255, (colour >> 8) & 255, (colour >> 16) & 255, colour >> 24);
+                return;
+            }
             const float f21 = FPU_MUL_S(m.rf(pl.D + 0x54u), pl.scale);
             const float f20 = FPU_MUL_S(m.rf(pl.D + 0x58u), pl.scale);
             env.calls += 8u; // 0x477050, 4 x 0x474640, 0x4747F0, 0x323860 (-> 0x321140)
@@ -2860,18 +2961,68 @@ namespace p3fes_native_effects
             const uint32_t flags3C = m.r32(pl.B + 0x3Cu) | pl.flagBits;
             uint32_t p0 = pl.ptr[0], p1 = pl.ptr[1], p2 = pl.ptr[2], p3 = pl.ptr[3];
             uint32_t drawn = 0u;
+            uint32_t uv = pl.ptr[4];
+            if (pl.atlas && !m.r32(pl.M))
+            {
+                m.w32(pl.texture+84,m.r32(pl.texture+84)+1);
+                m.w32(pl.M,pl.texture);
+            }
+            Vu basis{};
+            __m128 translation = _mm_setzero_ps();
+            if (pl.local)
+            {
+                // 3322F0, 3322B0, 357E30, then VMADDw with VF0.w at 327918.
+                basis.vf[0] = env.ctx->vu0_vf[0];
+                basis.vf[10] = m.ld4(pl.s6 + 16);
+                basis357E30(basis);
+                translation = PS2_VMUL(m.ld4(pl.s6), bc<3>(basis.vf[0]));
+                env.calls += 3;
+            }
             for (uint32_t i = 0u; i < pl.N; ++i)
             {
                 const uint32_t slot = pl.P + 0x20u * i;
                 if (m.ri32(slot + 0x10u) < 0)
                     continue;
-                m.w32(p0, m.r32(slot));
-                m.w32(p0 + 4u, m.r32(slot + 4u));
-                m.w32(p0 + 8u, m.r32(slot + 8u));
+                uint32_t colour = m.r32(slot+20);
+                float angle = m.rf(slot + 28), width = f21, height = f20;
+                if (pl.atlas)
+                {
+                    uint32_t frame = m.r32(slot + 16) % pl.frames, row = pl.rows + 24 * frame;
+                    m.w32(pl.track + 4, frame);
+                    m.w32(pl.track + 8, 0);
+                    auto half = [&](uint32_t off) {
+                        int16_t value;
+                        std::memcpy(&value, m.ram + row + off, 2);
+                        return int32_t(value);
+                    };
+                    for (unsigned k = 0; k < 4; ++k)
+                        m.wf(uv + 4 * k, FPU_DIV_S(cvtsw(half(8 + 2 * k) >> 4), pl.dimensions[k & 1]));
+                    uv += pl.stride[4];
+                    width = FPU_DIV_S(cvtsw(half(0)), 2.f);
+                    height = FPU_DIV_S(cvtsw(half(2)), 2.f);
+                    angle = FPU_ADD_S(angle, m.rf(row + 20));
+                    auto scale = _mm_set1_ps(pl.colourScale);
+                    auto tint = unpackColor(pl.colours ? m.r32(pl.colours + 4 * frame) : ~0u);
+                    auto mixed = PS2_VMUL(PS2_VMUL(tint, scale), PS2_VMUL(unpackColor(colour), scale));
+                    colour = packColor(PS2_VMUL(mixed, _mm_set1_ps(255.f)));
+                }
+                if (pl.local)
+                {
+                    alignas(16) float xyz[4];
+                    _mm_store_ps(xyz, PS2_VADD(rotate(basis, m.ld4(slot)), translation));
+                    for (unsigned k = 0; k < 3; ++k)
+                        m.wf(p0 + k * 4, xyz[k]);
+                }
+                else
+                {
+                    m.w32(p0, m.r32(slot));
+                    m.w32(p0 + 4u, m.r32(slot + 4u));
+                    m.w32(p0 + 8u, m.r32(slot + 8u));
+                }
                 p0 += pl.stride[0];
-                m.w32(p1, m.r32(slot + 0x14u));
+                m.w32(p1, colour);
                 p1 += pl.stride[1];
-                float f0 = m.rf(slot + 0x1Cu);
+                float f0 = angle;
                 if (cLe(env, f0, pl.f4))
                 {
                     if (cLt(env, f0, pl.f2))
@@ -2879,7 +3030,7 @@ namespace p3fes_native_effects
                         {
                             if (!cLt(env, f0, pl.f2))
                                 break;
-                            f0 = FPU_ADD_S(f0, pl.f3);
+                            f0 = FPU_ADD_S(f0, pl.atlas ? pl.addStep : pl.f3);
                             ++env.edges;
                         }
                 }
@@ -2891,12 +3042,13 @@ namespace p3fes_native_effects
                         f0 = FPU_SUB_S(f0, pl.f3);
                         ++env.edges;
                     }
-                m.wf(slot + 0x1Cu, f0);
+                if (!pl.atlas) m.wf(slot + 0x1Cu, f0);
                 m.wf(p3, f0);
                 p3 += pl.stride[3];
-                const float f1 = m.rf(slot + 0x18u);
-                m.wf(p2, FPU_MUL_S(f21, f1));
-                m.wf(p2 + 4u, FPU_MUL_S(f20, f1));
+                float f1 = m.rf(slot + 0x18u);
+                if (pl.atlas) f1=FPU_MUL_S(f1,pl.scale);
+                m.wf(p2, FPU_MUL_S(width, f1));
+                m.wf(p2 + 4u, FPU_MUL_S(height, f1));
                 p2 += pl.stride[2];
                 ++drawn;
             }
@@ -2914,6 +3066,8 @@ namespace p3fes_native_effects
                 m.w32(node + 0x18u, m.r32(pl.listSlot));
                 m.w32(pl.listSlot, node);
             }
+            // 4747F0 returns the atomic. With live particles 327AA8 leaves B in v0.
+            SET_GPR_U32(env.ctx, 2, drawn ? pl.B : pl.s1);
             if (env.cSet)
                 env.ctx->fcr31 = env.cVal ? (env.ctx->fcr31 | 0x800000u) : (env.ctx->fcr31 & ~0x800000u);
         }
@@ -2936,7 +3090,10 @@ namespace p3fes_native_effects
             if (g_mode == Mode::Log || !drawPrecheck(env, getRegU32(ctx, 4), ctx->f[12], pl))
             {
                 if (g_mode != Mode::Log)
+                {
                     ++g_stDraw.fallback;
+                    atlasRejected += pl.atlas;
+                }
                 g_origDraw(rdram, ctx, runtime);
                 if (g_mode == Mode::Log && g_timeMode >= 2)
                 {
@@ -2950,13 +3107,17 @@ namespace p3fes_native_effects
                 ++g_stDraw.tick;
                 if ((g_stDraw.tick % g_verifyEvery) == 0u)
                 {
-                    verifySmall(g_stDraw, "Draw 0x3275D0", g_origDraw, rdram, ctx, runtime, ra, [&](Env &e, R5900Context &) { drawRun(e, pl); }, false);
+                    verifySmall(g_stDraw, "Draw 0x3275D0", g_origDraw, rdram, ctx, runtime, ra, [&](Env &e, R5900Context &) { drawRun(e, pl); });
                     return;
                 }
                 g_origDraw(rdram, ctx, runtime);
                 return;
             }
             drawRun(env, pl);
+            drawEmpty += !pl.N;
+            drawAtlas += pl.atlas;
+            drawLocal += pl.local;
+            drawFour += pl.four;
             ctx->pc = ra;
             ++g_stDraw.native;
             chargeCycles(runtime, env.calls * 8u + env.edges * 32u);
@@ -2984,15 +3145,23 @@ namespace p3fes_native_effects
             const uint32_t R = m.r32(F + 0xA0u);
             if (!rangeOk(R, 0x10u) || (R & 3u) != 0u)
                 return false;
-            const uint32_t X = m.r32(kDirtyList);
-            if (!rangeOk(X, 8u))
-                return false;
             struct Rg { uint32_t a, n; };
             // written: the copy, the root's header and the list; read afterwards: the root pointer, the list head
-            const Rg r[6] = {{M, 0x40u}, {F + 0x10u, 0x40u}, {F + 0xA0u, 4u}, {kDirtyList, 4u}, {X, 8u}, {R, 0x10u}};
-            for (int i = 0; i < 6; ++i)
-                for (int j = i + 1; j < 6; ++j)
-                    if (overlap(r[i].a, r[i].n, r[j].a, r[j].n))
+            Rg r[6] = {{M, 0x40u}, {F + 0x10u, 0x40u}, {F + 0xA0u, 4u}, {R, 0x10u}, {kDirtyList, 4u}, {0u, 8u}};
+            int n = 4;
+            if ((m.r8(R + 3u) & 3u) == 0u) // it joins the list; a tree that is in it already leaves the list alone
+            {
+                r[5].a = m.r32(kDirtyList);
+                if (!rangeOk(r[5].a, 8u))
+                    return false;
+                n = 6;
+            }
+            // An empty list is its own next entry; frameRun goes in the original's order, so that is fine. (Up to fast47 that
+            // and a tree that is the newest entry were refused: 207,810 of 344,513 calls went to the guest function in
+            // fast44prof-1.log.)
+            for (int i = 0; i < n; ++i)
+                for (int j = i + 1; j < n; ++j)
+                    if (!(i == 4 && r[5].a == kDirtyList) && overlap(r[i].a, r[i].n, r[j].a, r[j].n))
                         return false;
             // the root may be the frame itself: its header (+0..+0xF) is outside the copy and the root pointer
             return true;
@@ -3130,6 +3299,345 @@ namespace p3fes_native_effects
         }
 
 
+        // ---- 0x34DC00: an effect made of little models ----------------------------------------------------------------------
+        // Every living particle draws the same clump: colour into its materials, a matrix from axis, angle, size and place into
+        // its frame, RpClumpRender. The petals of the cherry trees are 200 particles, and each went through ten guest and
+        // native functions: about 50 us of the game thread per petal, 10 ms of the 36 ms of a frame of scene 802 on the Vita
+        // (fast44prof-1.log, 344 to 349 s). The loop is native now. The frame on the guest's stack and the saved registers are
+        // kept as the original has them, so where something has to wait, or is not as expected, the guest goes on in the middle.
+        constexpr uint32_t kClumps = 0x0034DC00u, kClumpRender = 0x00491630u, kAtomicRender = 0x00490860u, kFade = 0x0034D3A0u;
+        GuestFunction g_origClumps = nullptr;
+        bool g_enClumps = true;
+        AtomicDrawer g_drawAtomic = nullptr;  // renderware's own drawing, for atomics that use RpAtomicDefaultRender
+        GuestFunction g_atomicHook = nullptr; // what the table must hold at 0x490860 for that
+        unsigned long long g_clumpEffects = 0u, g_clumpsDrawn = 0u, g_clumpsByGuest = 0u, g_clumpsHandedBack = 0u;
+
+        struct Clumps
+        {
+            static constexpr p3fes_guest::Layout kLayout{0x230u, 0x90u, 0x20u, 7u, 0u, 7u};
+            uint8_t *ram;
+            R5900Context *ctx;
+            PS2Runtime *runtime;
+            Env env;
+            p3fes_guest::Guest guest;
+            uint32_t sp = 0u, effect = 0u, clump = 0u, frame = 0u, count = 0u, particle = 0u, own = 0u;
+            bool local = false, direct = false;
+            uint32_t atomics[8] = {}, atomicCount = 0u;
+            struct Part { uint32_t frame, parent; } tree[8]; // the frames below the root in the order the sync visits them; parent: index + 1, 0 = the root
+            uint32_t treeCount = 0u;
+            ForAllPlan colours;
+
+            Clumps(uint8_t *r, R5900Context *c, PS2Runtime *rt) : ram(r), ctx(c), runtime(rt), env{r, rt, c, Mem{r, nullptr}}, guest{r, c, rt} {}
+
+            // Nothing is written. False: the guest function runs.
+            bool good()
+            {
+                const Mem &m = env.m;
+                effect = getRegU32(ctx, 4);
+                env.gp = getRegU32(ctx, 28);
+                const uint32_t top = getRegU32(ctx, 29);
+                if ((top & 15u) != 0u || !rangeOk(top - 0x1000u, 0x1000u) || !rangeOk(effect, 0x60u) || (effect & 3u) != 0u || !rangeOk(env.gp - 0x7F30u, 0x200u))
+                    return false;
+                sp = top - kLayout.size;
+                const uint32_t emitter = m.r32(effect + 0x58u);
+                uint16_t kind;
+                std::memcpy(&kind, ram + effect + 0xCu, 2u);
+                if (!rangeOk(emitter, 0x24u) || (emitter & 3u) != 0u || kind != 3u)
+                    return false;
+                count = m.r32(emitter + 8u);
+                particle = m.r32(emitter + 0x18u);
+                own = m.r32(effect + 0x5Cu);
+                clump = m.r32(effect + 0x54u);
+                const uint32_t place = m.r32(emitter + 0x20u);
+                if (count == 0u || count > 0x1000u || m.r32(emitter + 0x10u) == 0u || !rangeOk(particle, count * 0x20u) || !rangeOk(own, count * 0x18u) ||
+                    !rangeOk(place, 0x20u) || ((particle | place) & 15u) != 0u || (own & 3u) != 0u || (clump & 3u) != 0u || !rangeOk(clump, 0x10u))
+                    return false;
+                local = (m.r32(emitter + 0xCu) & 1u) != 0u;
+                env.sp = sp;
+                frame = m.r32(clump + 4u);
+                if (!forAllPrecheck(env, clump, sp + 0x22Cu, colours) || colours.atoms == 0u || !frameArgs(env, frame, sp + 0x120u, 0u))
+                    return false;
+                directDraw();
+                // the colours must not land in what the loop reads
+                for (uint32_t node = m.r32(clump + 8u); node != clump + 8u; node = m.r32(node))
+                {
+                    const uint32_t geometry = m.r32(node - 0x40u + 0x18u), list = m.r32(geometry + 0x20u);
+                    for (uint32_t i = 0u; i < m.r32(geometry + 0x24u); ++i)
+                    {
+                        const uint32_t to = m.r32(list + 4u * i) + 4u;
+                        if (overlap(to, 4u, particle, count * 0x20u) || overlap(to, 4u, own, count * 0x18u) || overlap(to, 4u, effect, 0x60u) ||
+                            overlap(to, 4u, frame, 0xA8u) || inTree(to) || overlap(to, 4u, sp - 0x400u, 0x630u) || overlap(to, 4u, 0x0069C4D0u, 0x1Cu))
+                            return false;
+                    }
+                }
+                return true;
+            }
+
+            bool inTree(uint32_t address) const
+            {
+                for (uint32_t i = 0u; i < treeCount; ++i)
+                    if (overlap(address, 4u, tree[i].frame, 0xA4u))
+                        return true;
+                return false;
+            }
+
+            // The frames of the model. False: more than a little model has, or not a sound tree.
+            bool below(uint32_t parent, uint32_t index)
+            {
+                const Mem &m = env.m;
+                for (uint32_t child = m.r32(parent + 0x98u); child != 0u; child = m.r32(child + 0x9Cu))
+                {
+                    if (treeCount == 8u || !rangeOk(child, 0xA4u) || (child & 15u) != 0u || m.r32(child + 4u) != parent || m.r32(child + 0xA0u) != frame ||
+                        overlap(child, 0xA4u, frame, 0xA4u) || overlap(child, 0xA4u, particle, count * 0x20u) || overlap(child, 0xA4u, own, count * 0x18u) ||
+                        overlap(child, 0xA4u, effect, 0x60u) || overlap(child, 0xA4u, clump, 0x10u))
+                        return false;
+                    for (uint32_t i = 0u; i < treeCount; ++i)
+                        if (overlap(child, 0xA4u, tree[i].frame, 0xA4u))
+                            return false;
+                    tree[treeCount++] = {child, index};
+                    if (!below(child, treeCount))
+                        return false;
+                }
+                return true;
+            }
+
+            // RpClumpRender for the usual case: a few frames, atomics that RenderWare draws itself
+            void directDraw()
+            {
+                const Mem &m = env.m;
+                atomicCount = treeCount = 0u;
+                direct = g_drawAtomic != nullptr && g_drawAtomic(ram, 0u, ctx, runtime) && runtime->lookupFunction(kAtomicRender) == g_atomicHook && m.r32(frame + 0xA0u) == frame && below(frame, 0u);
+                for (uint32_t node = m.r32(clump + 8u); direct && node != clump + 8u; node = m.r32(node))
+                {
+                    const uint32_t atomic = node - 0x40u;
+                    if (atomicCount == 8u || !rangeOk(atomic, 0x70u) || m.r32(atomic + 0x48u) != kAtomicRender)
+                    {
+                        direct = false;
+                        break;
+                    }
+                    const uint32_t at = m.r32(atomic + 4u);
+                    bool known = at == frame;
+                    for (uint32_t i = 0u; i < treeCount; ++i)
+                        known |= tree[i].frame == at;
+                    if (!known)
+                        direct = false;
+                    else if ((m.r8(atomic + 2u) & 4u) != 0u)
+                        atomics[atomicCount++] = atomic;
+                }
+            }
+
+            // 0x4CF4C0 (RenderWare's sync of a moved tree) with 0x4CF3B0 for the lower levels
+            void sync(uint32_t flags)
+            {
+                Mem &m = env.m;
+                if ((flags & 4u) != 0u)
+                    std::memcpy(ram + frame + 0x50u, ram + frame + 0x10u, 64u);
+                uint32_t inherited[9];
+                inherited[0] = flags;
+                for (uint32_t i = 0u; i < treeCount; ++i)
+                {
+                    const uint32_t child = tree[i].frame, all = inherited[tree[i].parent] | m.r8(child + 3u);
+                    inherited[i + 1u] = all;
+                    if ((all & 4u) == 0u)
+                        continue;
+                    multiply(child + 0x50u, child + 0x10u, (tree[i].parent == 0u ? frame : tree[tree[i].parent - 1u].frame) + 0x50u);
+                    m.w8(child + 3u, static_cast<uint8_t>(m.r8(child + 3u) & ~4u));
+                }
+                m.w8(frame + 3u, static_cast<uint8_t>(flags & 0xFAu));
+            }
+
+            bool render(uint32_t at)
+            {
+                if (!direct)
+                {
+                    ++g_clumpsByGuest;
+                    return guest.call(kClumpRender, at, clump);
+                }
+                if (atomicCount != 0u)
+                    if (const uint32_t flags = env.m.r8(frame + 3u); (flags & 1u) != 0u)
+                        sync(flags);
+                for (uint32_t i = 0u; i < atomicCount; ++i)
+                    g_drawAtomic(ram, atomics[i], ctx, runtime);
+                env.calls += 1u + 3u * atomicCount;
+                return true;
+            }
+
+            void multiply(uint32_t to, uint32_t a, uint32_t b)
+            {
+                p3fes_rw_matrix_math::Matrix first, second, result{};
+                std::memcpy(first.data(), ram + a, 64u);
+                std::memcpy(second.data(), ram + b, 64u);
+                if (!p3fes_rw_matrix_math::multiply(first, second, result))
+                {
+                    // numbers the quick way does not take: the generated instructions, a leaf function
+                    guest.call(0x4C2F30u, 0x34DF2Cu, to, a, b);
+                    return;
+                }
+                // unused fourth words: what the vector registers hold there
+                for (unsigned column = 1u; column < 4u; ++column)
+                    std::memcpy(&result[column * 4u + 3u], reinterpret_cast<const char *>(&ctx->vu0_vf[9u + column]) + 12u, 4u);
+                const uint32_t flags = env.m.r32(a + 0xCu) & env.m.r32(b + 0xCu);
+                std::memcpy(result.data() + 3, &flags, 4u);
+                std::memcpy(ram + to, result.data(), 64u);
+                ++env.calls;
+            }
+
+            void one(uint32_t matrix)
+            {
+                Mem &m = env.m;
+                for (uint32_t i = 0u; i < 16u; ++i)
+                    if (i % 4u != 3u)
+                        m.wf(matrix + 4u * i, i == 0u || i == 5u || i == 10u ? 1.0f : 0.0f);
+                m.w32(matrix + 0xCu, m.r32(matrix + 0xCu) | 0x20003u);
+            }
+
+            void run()
+            {
+                Mem &m = env.m;
+                p3fes_guest::Frame saved(ram, ctx, kLayout);
+                const uint32_t gp = env.gp, emitter = m.r32(effect + 0x58u), place = m.r32(emitter + 0x20u);
+                const float unit = m.rf(gp - 0x7DE8u), speed = m.rf(effect + 8u);
+                float grown = 1.0f;
+                const bool none = FPU_C_EQ_S(0.0f, speed);
+                ctx->fcr31 = none ? (ctx->fcr31 | 0x800000u) : (ctx->fcr31 & ~0x800000u);
+                if (!none)
+                    grown = ps2FpuDivide(ctx->fcr31, 1.0f, speed);
+                const __m128 base = PS2_VMUL(unpackColor(m.r32(effect + 4u)), _mm_set1_ps(unit));
+                m.w32(sp + 0x228u, m.r32(effect + 4u));
+                m.st4(sp + 0x1C0u, base);
+                Vu basis{};
+                basis.vf[0] = ctx->vu0_vf[0];
+                basis.vf[10] = m.ld4(place + 0x10u);
+                m.st4(sp + 0x1A0u, basis.vf[10]);
+                basis357E30(basis);
+                __m128 translation = _mm_setzero_ps();
+                if (local)
+                {
+                    m.st4(sp + 0x1B0u, m.ld4(place));
+                    basis.vf[31] = m.ld4(place);
+                    translation = PS2_VMUL(basis.vf[31], bc<3>(basis.vf[0]));
+                }
+                for (uint32_t row = 0u; row < 4u; ++row)
+                {
+                    m.st4(sp + 0x160u + 16u * row, basis.vf[28u + row]);
+                    if (!local)
+                        for (uint32_t i = 0u; i < 3u; ++i)
+                            m.w32(sp + 0xE0u + 16u * row + 4u * i, m.r32(sp + 0x160u + 16u * row + 4u * i));
+                }
+                SET_GPR_U32(ctx, 16, clump);
+                SET_GPR_U32(ctx, 19, effect);
+                SET_GPR_U32(ctx, 21, count);
+                ctx->f[21] = 1.0f;
+                ctx->f[25] = unit;
+                ctx->f[26] = grown;
+                const float turn = m.rf(gp - 0x7F30u);
+                if (local)
+                {
+                    SET_GPR_U32(ctx, 22, 0x20003u);
+                    ctx->f[20] = turn;
+                    ctx->f[22] = 0.0f;
+                    ctx->f[23] = 0.5f;
+                    ctx->f[24] = 255.0f;
+                }
+                env.calls += local ? 3u : 2u;
+                const uint32_t head = local ? 0x34E0A8u : 0x34DDB8u;
+                uint16_t steady;
+                std::memcpy(&steady, ram + effect + 0x30u, 2u);
+                const float gravity = m.rf(effect + 0x2Cu);
+
+                for (uint32_t i = 0u;; ++i, particle += 0x20u, own += 0x18u)
+                {
+                    SET_GPR_U32(ctx, 17, own);
+                    SET_GPR_U32(ctx, 18, particle);
+                    SET_GPR_U32(ctx, 20, i);
+                    if (i != 0u) // the back edge of the guest's loop
+                    {
+                        ctx->pc = head;
+                        chargeCycles(runtime, env.calls * 8u + env.edges * 32u);
+                        env.calls = env.edges = 0u;
+                        if (runtime->eeCheckpointDue())
+                            return;
+                    }
+                    const int32_t life = m.ri32(particle + 0x10u);
+                    if (life >= 0)
+                    {
+                        // What the matrix needs, before anything is written.
+                        const float t = cvtsw(life);
+                        const float turned = FPU_ADD_S(FPU_MUL_S(m.rf(own + 0x10u), t), FPU_MUL_S(0.5f, FPU_MUL_S(t, FPU_MUL_S(gravity, t))));
+                        const bool still = FPU_C_OLT_S(turned, 0.0f);
+                        const float angle = FPU_MUL_S(turn, FPU_ADD_S(turned, m.rf(own + 0xCu)));
+                        const uint32_t matrix = sp + (local ? 0x120u : 0xA0u);
+                        if (!frameArgs(env, frame, sp + 0x120u, 0u) || (!still && !rotateArgs(env, matrix, own, 0u, angle)))
+                        {
+                            ++g_clumpsHandedBack;
+                            guest.goOn(g_origClumps, head);
+                            return;
+                        }
+                        __m128 at = _mm_setzero_ps();
+                        if (local)
+                        {
+                            at = PS2_VADD(rotate(basis, m.ld4(particle)), translation);
+                            m.st4(0x0069C4D0u, at);
+                            for (uint32_t k = 0u; k < 3u; ++k)
+                                m.w32(sp + 0x1F8u + 4u * k, m.r32(0x0069C4D0u + 4u * k));
+                        }
+                        __m128 colour = PS2_VMUL(PS2_VMUL(unpackColor(m.r32(particle + 0x14u)), _mm_set1_ps(unit)), base);
+                        ctx->vu0_vf[11] = base;
+                        if (static_cast<int8_t>(m.r8(own + 0x14u)) >= 0)
+                        {
+                            PS2_VU0_VF_WRITE(ctx, 10, colour);
+                            if (!guest.call(kFade, local ? 0x34E160u : 0x34DE14u, effect, own, static_cast<uint32_t>(life)))
+                                return;
+                            colour = ctx->vu0_vf[10];
+                        }
+                        const uint32_t word = packColor(PS2_VMUL(colour, _mm_set1_ps(255.0f)));
+                        ctx->vu0_vf[10] = _mm_castsi128_ps(wholeColor(PS2_VMUL(colour, _mm_set1_ps(255.0f))));
+                        m.w32(sp + 0x22Cu, word);
+                        forAllRun(env, colours);
+                        env.cSet = true;
+                        env.cVal = still;
+                        if (still)
+                            one(matrix);
+                        else
+                            rotateRun(env, matrix, own, angle);
+                        if (env.cSet)
+                            ctx->fcr31 = env.cVal ? (ctx->fcr31 | 0x800000u) : (ctx->fcr31 & ~0x800000u);
+                        if (!local)
+                            multiply(sp + 0x120u, sp + 0xA0u, sp + 0xE0u);
+                        const float size = steady == 0u ? m.rf(particle + 0x18u) : FPU_MUL_S(m.rf(particle + 0x18u), grown);
+                        for (uint32_t k = 0u; k < 3u; ++k)
+                            m.wf(sp + 0x208u + 4u * k, FPU_MUL_S(m.rf(0x0069C4E0u + 4u * k), size));
+                        scaleRun(env, sp + 0x120u, sp + 0x208u, 2u);
+                        if (!local)
+                            for (uint32_t k = 0u; k < 3u; ++k)
+                                m.w32(sp + 0x208u + 4u * k, m.r32(particle + 4u * k));
+                        translateRun(env, sp + 0x120u, sp + (local ? 0x1F8u : 0x208u), 2u);
+                        frameRun(env, frame, sp + 0x120u);
+                        env.calls += 4u;
+                        ++g_clumpsDrawn;
+                        if (!render(local ? 0x34E320u : 0x34E00Cu))
+                            return;
+                    }
+                    if (i + 1u == count)
+                        break;
+                }
+                saved.leave();
+                chargeCycles(runtime, env.calls * 8u + env.edges * 32u);
+            }
+        };
+
+        void clumpsHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            if (ctx->pc == kClumps && g_mode == Mode::On)
+                if (Clumps effect(rdram, ctx, runtime); effect.good())
+                {
+                    ++g_clumpEffects;
+                    effect.run();
+                    return;
+                }
+            g_origClumps(rdram, ctx, runtime);
+        }
+
         // ---- measurement only: P3FES_EFFECTS_PROBE=addr[,addr...] with P3FES_EFFECTS_ALTERNATE=s --------------------------
         // Stubs that return at once ($v0 = 0): the host thread of install() swaps them for the original functions every s
         // seconds, so the instructions per frame of the stubbed windows minus the normal ones is the true inclusive cost of
@@ -3209,6 +3717,18 @@ namespace p3fes_native_effects
     {
         if (g_mode == Mode::Off)
             return;
+        if (g_clumpEffects)
+            std::fprintf(stderr, "[p3fes-effects] little models: effects=%llu models=%llu drawn by the guest=%llu handed back=%llu\n", g_clumpEffects, g_clumpsDrawn,
+                         g_clumpsByGuest, g_clumpsHandedBack);
+        if (g_stDraw.calls)
+        {
+            std::fprintf(stderr, "[p3fes-effects] variant2 native=%llu rejected=%llu\n",drawAtlas,atlasRejected);
+            unsigned long long classified = atlasRejected;
+            for (auto count : drawVariant) classified += count;
+            std::fprintf(stderr, "[p3fes-effects] draw local=%llu variant4=%llu empty=%llu rejected variant0/3/5/6/7/other=%llu/%llu/%llu/%llu/%llu/%llu guards=%llu\n",
+                         drawLocal, drawFour, drawEmpty, drawVariant[0], drawVariant[3], drawVariant[5],
+                         drawVariant[6], drawVariant[7], drawVariant[8], g_stDraw.fallback - classified);
+        }
         std::fprintf(stderr,
                      "[p3fes-effects] calls=%llu native=%llu early=%llu fallback=%llu (range=%llu alias=%llu count=%llu type2=%llu trail=%llu) resumed=%llu | "
                      "kinds %llu/%llu/%llu | particles=%llu spawns=%llu bursts=%llu expired=%llu trail init/low/high=%llu/%llu/%llu | sinGuest=%llu guestFail=%llu\n",
@@ -3295,6 +3815,12 @@ namespace p3fes_native_effects
                          static_cast<double>(g_c.ns) / 1e3 / static_cast<double>(g_c.nsCalls));
     }
 
+    void setAtomicDrawer(PS2Runtime::RecompiledFunction hook, AtomicDrawer draw)
+    {
+        g_atomicHook = hook;
+        g_drawAtomic = draw;
+    }
+
     bool install(PS2Runtime &runtime)
     {
         const char *value = std::getenv("P3FES_NATIVE_EFFECTS");
@@ -3375,13 +3901,13 @@ namespace p3fes_native_effects
                     ++g_tfCount;
             }
             enAf30 = false;
-            g_enForAll = g_enScale = g_enTranslate = g_enRotate = g_enDraw = g_enFrame = false;
+            g_enForAll = g_enScale = g_enTranslate = g_enRotate = g_enDraw = g_enFrame = g_enClumps = false;
         }
         else if (const char *e = std::getenv("P3FES_EFFECTS_PROBE"); e && *e)
         {
             // measurement: only the probes, no native path
             enAf30 = false;
-            g_enForAll = g_enScale = g_enTranslate = g_enRotate = g_enDraw = g_enFrame = false;
+            g_enForAll = g_enScale = g_enTranslate = g_enRotate = g_enDraw = g_enFrame = g_enClumps = false;
             const char *list = e;
             while (*list && g_probeCount < 4u)
             {
@@ -3402,7 +3928,7 @@ namespace p3fes_native_effects
         {
             const std::string list = std::string(",") + e + ",";
             if (list == ",all,")
-                g_enForAll = g_enScale = g_enTranslate = g_enRotate = g_enDraw = g_enFrame = true;
+                g_enForAll = g_enScale = g_enTranslate = g_enRotate = g_enDraw = g_enFrame = g_enClumps = true;
             else
             {
                 enAf30 = list.find(",af30,") != std::string::npos;
@@ -3412,6 +3938,7 @@ namespace p3fes_native_effects
                 g_enRotate = list.find(",rotate,") != std::string::npos;
                 g_enDraw = list.find(",draw,") != std::string::npos;
                 g_enFrame = list.find(",frame,") != std::string::npos;
+                g_enClumps = list.find(",clumps,") != std::string::npos;
             }
         }
         g_colorCb = runtime.lookupFunction(kColorCallback);
@@ -3422,12 +3949,13 @@ namespace p3fes_native_effects
         const bool h4 = g_enRotate && installOne(runtime, kMatrixRotate, &rotateHook, g_origRotate);
         const bool h5 = g_enDraw && installOne(runtime, kDraw, &drawHook, g_origDraw);
         const bool h6 = g_enFrame && installOne(runtime, kFrameTransform, &frameHook, g_origFrame);
+        const bool h7 = g_enClumps && g_mode == Mode::On && installOne(runtime, kClumps, &clumpsHook, g_origClumps);
         if (g_alternate > 0 && g_mode == Mode::On && (h0 || h1 || h2 || h3 || h4 || h5 || h6 || g_probeCount != 0u))
         {
             // measurement: a host thread swaps the hooks for the original functions and back every <seconds> (the game thread
             // keeps its direct calls to the generated functions while they are off, the same as without this file)
             struct Swap { uint32_t address; GuestFunction hook, original; };
-            static Swap swaps[8];
+            static Swap swaps[12];
             uint32_t n = 0u;
             if (h0) swaps[n++] = {kEntry, &hook, g_orig};
             if (h1) swaps[n++] = {kForAllAtomics, &forAllHook, g_origForAll};
@@ -3436,6 +3964,7 @@ namespace p3fes_native_effects
             if (h4) swaps[n++] = {kMatrixRotate, &rotateHook, g_origRotate};
             if (h5) swaps[n++] = {kDraw, &drawHook, g_origDraw};
             if (h6) swaps[n++] = {kFrameTransform, &frameHook, g_origFrame};
+            if (h7) swaps[n++] = {kClumps, &clumpsHook, g_origClumps};
             for (uint32_t i = 0u; i < g_probeCount; ++i)
                 swaps[n++] = {g_probeAddr[i], kProbeStubs[i], g_probeOrig[i]};
             static PS2Runtime *rt = &runtime;
@@ -3457,8 +3986,8 @@ namespace p3fes_native_effects
                             }
                         }).detach();
         }
-        std::fprintf(stderr, "[p3fes-native] effects mode=%s hooks: particles(0x32AF30)=%u forAllAtomics=%u matrixScale=%u matrixTranslate=%u matrixRotate=%u draw=%u frame=%u\n",
-                     g_mode == Mode::Verify ? "verify" : (g_mode == Mode::Log ? "log" : "on"), h0 ? 1u : 0u, h1 ? 1u : 0u, h2 ? 1u : 0u, h3 ? 1u : 0u, h4 ? 1u : 0u, h5 ? 1u : 0u, h6 ? 1u : 0u);
-        return h0 || h1 || h2 || h3 || h4 || h5 || h6 || g_probeCount != 0u || g_tfCount != 0u;
+        std::fprintf(stderr, "[p3fes-native] effects mode=%s hooks: particles(0x32AF30)=%u forAllAtomics=%u matrixScale=%u matrixTranslate=%u matrixRotate=%u draw=%u frame=%u clumps=%u\n",
+                     g_mode == Mode::Verify ? "verify" : (g_mode == Mode::Log ? "log" : "on"), h0 ? 1u : 0u, h1 ? 1u : 0u, h2 ? 1u : 0u, h3 ? 1u : 0u, h4 ? 1u : 0u, h5 ? 1u : 0u, h6 ? 1u : 0u, h7 ? 1u : 0u);
+        return h0 || h1 || h2 || h3 || h4 || h5 || h6 || h7 || g_probeCount != 0u || g_tfCount != 0u;
     }
 }

@@ -263,13 +263,13 @@ void SoundPipe::frame(double now) {
     double alive = alive_;
     if (last_push_t_ >= 0.0 && now - last_push_t_ < kStall) alive += std::max(0.0, now - last_push_t_ - wait_since_);
     const std::size_t size = marks_.size();
-    marks_[marks_next_] = {alive, pushed_};
+    marks_[marks_next_] = {alive, pushed_ + unheard_};
     marks_next_ = (marks_next_ + 1) % size;
     marks_count_ = std::min(marks_count_ + 1, size);
     const auto back = [&](std::size_t k) -> const Mark & { return marks_[(marks_next_ + size - 1 - k) % size]; };  // 0 is the newest
     const auto speed_over = [&](double window) {  // sound made per second of running time over the last `window`, or -1
         for (std::size_t k = 1; k < marks_count_; ++k)
-            if (alive - back(k).alive >= window) return static_cast<double>(pushed_ - back(k).pushed) / (kRate * (alive - back(k).alive));
+            if (alive - back(k).alive >= window) return static_cast<double>(pushed_ + unheard_ - back(k).pushed) / (kRate * (alive - back(k).alive));
         return -1.0;
     };
     const double measured = speed_over(kWindow);

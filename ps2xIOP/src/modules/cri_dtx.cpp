@@ -121,7 +121,7 @@ namespace ps2x::iop::detail
             int stream = -1; // SPU2 PCM stream, -1 when none was free
         };
 
-        class CriDtxService final : public IopService
+        class CriDtxService final : public IopService, public SifWatcher
         {
         public:
             explicit CriDtxService(IopHost &host)
@@ -189,6 +189,12 @@ namespace ps2x::iop::detail
                 if (request.receive.address != 0u && request.receive.size != 0u)
                     (void)writeRpcWords(m_host, request.receive, reply);
                 return result;
+            }
+
+            [[nodiscard]] bool watchesSifTransfers() const override
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                return !m_channels.empty();
             }
 
             // The EE has just DMAed a block to the IOP side of a DTX channel: answer it by DMAing one back.

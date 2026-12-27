@@ -3,6 +3,7 @@
 //   clang++ -std=gnu++20 -O1 -g -Wall -I ps2xRuntime/include -I ps2xRuntime/src/lib \
 //     -I ps2xRuntime/src/lib/game_overrides -I p3fes -I ps2xRuntime/src/lib/gs \
 //     ps2xRuntime/src/lib/game_overrides/p3fes_native_present.cpp \
+//     ps2xRuntime/src/lib/game_overrides/p3fes_hd_textures.cpp \
 //     ps2xRuntime/src/lib/game_overrides/tests/p3fes_native_present_test.cpp -o present_test
 // (p3fes_native_movie::shutdownHost is stubbed below. -DP3FES_PRESENT_TEST_NO_RECYCLE skips the state
 // recycling checks, so the remaining ones can also be run against the previous implementation.)
@@ -20,6 +21,8 @@
 #include <vector>
 
 namespace p3fes_native_movie { void shutdownHost() {} }
+extern "C" int ps2xFrameHistEnabled() { return 0; }
+extern "C" void ps2xFrameHistAddLock(uint64_t) {}
 
 namespace nr = p3fes::native_renderer;
 namespace present = p3fes_native_present;
@@ -28,6 +31,8 @@ namespace
 {
 struct Observations
 {
+    std::vector<float> poses;
+    unsigned meshUploads = 0, meshRemovals = 0;
     unsigned uploads = 0, draws = 0, missing = 0, wrongValue = 0;
     std::unordered_map<std::string, unsigned> colors; // name -> first texel
     std::vector<unsigned> drawnValues;                // value of the first material texture per mesh draw
@@ -53,15 +58,20 @@ public:
         return true;
     }
     void removeTexture(std::string_view name) override { observed.colors.erase(std::string(name)); }
-    bool uploadMesh(nr::MeshId, const nr::MeshData &, std::string &) override { return true; }
-    void removeMesh(nr::MeshId) override {}
+    bool uploadMesh(nr::MeshId, const nr::MeshData &, std::string &) override { ++observed.meshUploads; return true; }
+    void removeMesh(nr::MeshId) override { ++observed.meshRemovals; }
     void beginFrame(const nr::Camera &, nr::ClearColor) override {}
     void setCamera(const nr::Camera &) override {}
+    void beginTextureTarget(std::string_view, int, int) override {}
+    void endTextureTarget() override {}
+    void setWidescreen(int) override {}
+    void setScreenPlacement(ScreenPlacement) override {}
     void clear(nr::ClearColor, bool, bool) override {}
     void drawMesh(nr::MeshId, const nr::Matrix4 &, const nr::MeshDrawState &state) override
     {
         ++observed.draws;
         bool first = true;
+        if (!state.skinPalette.empty()) observed.poses.push_back(state.skinPalette.front()[12]);
         for (const auto &name : state.materialTextures)
         {
             if (name.empty()) continue;
@@ -119,6 +129,27 @@ int main()
     assert(present::renderHostFrame());
     assert(observed.draws == 2 && observed.missing == 0 && observed.uploads == 1);
 
+    // Two draws sharing one texture plan must keep their independent poses.
+    observed.poses.clear();
+    present::beginFrame({});
+    {
+        nr::MeshDrawState base;
+        base.materialTextures = {"a-10"};
+        auto record = present::makeRetainedState(base);
+        for (float x : {3.f, 9.f})
+        {
+            auto posed = present::acquireDrawState();
+            posed = *record;
+            posed.skinPalette.push_back(nr::kIdentityMatrix);
+            posed.skinPalette.front()[12] = x;
+            present::drawMeshShared(1, nr::kIdentityMatrix, record, nullptr, 0, &posed.skinPalette);
+        }
+        assert(record->skinPalette.empty());
+    }
+    present::endFrame();
+    assert(present::renderHostFrame());
+    assert((observed.poses == std::vector<float>{3.f, 9.f}) && !observed.missing);
+
     // Retire after use, then redefine the same name within the same frame: both the retained old
     // definition and the new one must not disturb the frame (no missing texture, no crash).
     observed = {};
@@ -163,6 +194,41 @@ int main()
     observed = {};
     assert(present::renderHostFrame());
     assert(observed.draws == 1 && observed.wrongValue == 0);
+
+    // A mesh retired while a finished frame still draws it stays on the GPU for that frame and goes with the next one.
+    {
+        present::defineMesh(2, {});
+        present::beginFrame({});
+        present::drawMesh(2, nr::kIdentityMatrix, {});
+        present::endFrame();
+        assert(present::renderHostFrame());
+        present::beginFrame({});
+        present::drawMesh(2, nr::kIdentityMatrix, {});
+        present::endFrame();
+        present::retireMesh(2);
+        present::retireMesh(2); // unknown by now: ignored
+        observed = {};
+        assert(present::renderHostFrame());
+        assert(observed.draws == 1 && observed.meshRemovals == 0 && observed.meshUploads == 0);
+        present::defineMesh(3, {});
+        present::beginFrame({});
+        present::drawMesh(3, nr::kIdentityMatrix, {});
+        present::endFrame();
+        observed = {};
+        assert(present::renderHostFrame());
+        assert(observed.draws == 1 && observed.meshRemovals == 1 && observed.meshUploads == 1);
+        // Skipped meshes are left out until the list is replaced.
+        for (const bool skip : {true, false})
+        {
+            present::setSkippedMeshes(skip ? std::vector<nr::MeshId>{3} : std::vector<nr::MeshId>{});
+            present::beginFrame({});
+            present::drawMesh(3, nr::kIdentityMatrix, {});
+            present::endFrame();
+            observed = {};
+            assert(present::renderHostFrame());
+            assert(observed.draws == (skip ? 0u : 1u));
+        }
+    }
 
     // Drawn states come back through acquireDrawState with defaults but their storage kept.
 #ifndef P3FES_PRESENT_TEST_NO_RECYCLE

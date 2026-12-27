@@ -1,9 +1,11 @@
+#include "p3fes_ambience.h"
 // Host test for p3fes_adx_stream. Build (from the repository root):
 //   clang++ -std=c++17 -O2 -Wall -Wextra \
 //     -I ps2xRuntime/src/lib/game_overrides \
 //     ps2xRuntime/src/lib/game_overrides/p3fes_adx_stream.cpp \
 //     ps2xRuntime/src/lib/game_overrides/tests/p3fes_adx_stream_test.cpp -o adx_test
 // Run:
+//   adx_test --ambience  (in a temporary directory)
 //   adx_test <BGM.CVM> <ffmpeg> <work dir> [--all] [track ...]
 // Tracks are names such as 53.ADX. With no track the default set is used;
 // --all also tests every one of the CVM's ADX files at source rate.
@@ -461,8 +463,87 @@ namespace
     }
 }
 
+// Standalone fixture for machines without the disc or ffmpeg.
+static int ambienceTest()
+{
+    using p3fes_native_bgm::detail::Ambience;
+    const std::string file = "ambience-test.adx";
+    std::vector<uint8_t> data(64 + 4*18, 0);
+    data[0] = 0x80;
+    data[3] = 60;
+    data[4] = 3;
+    data[5] = 18;
+    data[6] = 4;
+    data[7] = 1;
+    data[10] = 0x5d;
+    data[11] = 0xc0;
+    data[15] = 128;
+    data[17] = 244;
+    data[18] = 3;
+    for (int block = 0; block < 4; ++block)
+    {
+        data[65 + block*18] = 100;
+        data[66 + block*18] = uint8_t(0x10 + block);
+    }
+    auto open = [&]() {
+        auto r = std::make_unique<AdxStreamReader>();
+        if (!r->openRange(file, 0, 0))
+            std::exit(2);
+        return r;
+    };
+    check(writeFile(file, data), "write synthetic 24 kHz ADX", file);
+    Ambience a;
+    std::array<int16_t, 512> music{}, ref{};
+    a.start(open(), 1, 0);
+    a.mix(ref.data(), 256);
+    check(!a.reader && !a.failed && ref[0] > 0, "nonlooping EOF", file);
+    music.fill(700);
+    a.start(open(), .5f, 0);
+    a.paused = true;
+    a.mix(music.data(), 16);
+    check(music[0] == 700 && !a.position, "pause preserves music and cursor", file);
+    a.paused = false;
+    a.pan = -1;
+    a.mix(music.data(), 16);
+    check(music[0] == 700 + ref[0]/2 && music[1] == 700, "sum, gain and pan", file);
+    a.stop(4);
+    a.mix(music.data()+32, 16);
+    check(!a.reader && music[32] == 700 + int(ref[32]*.375f) && music[38] == 700,
+          "fade to silence over four frames", file);
+    a.mix(music.data()+64, 1);
+    check(music[64] == 700, "music continues after ambience stop", file);
+    music.fill(32760);
+    a.start(open(), 1, 0);
+    a.mix(music.data(), 1);
+    check(music[0] == 32767, "saturating sum", file);
+    a.stop();
+    a.start(open(), 1, 4);
+    music.fill(0);
+    a.mix(music.data(), 4);
+    check(music[0] == ref[0]/4 && music[6] == ref[6], "fade in", file);
+    a.setVolume(0, 2);
+    a.mix(music.data()+8, 2);
+    check(music[8] == ref[8]/2 && !music[10], "volume ramp", file);
+    a.stop();
+    data[27] = 1;
+    data[31] = 32;
+    data[39] = 96;
+    check(writeFile(file, data), "write loop header", file);
+    a.start(open(), 1, 0);
+    music.fill(0);
+    a.mix(music.data(), 256);
+    check(a.reader && a.position == 128 && music[384] == music[128], "embedded loop point", file);
+    a.loop = false;
+    a.mix(music.data(), 64);
+    check(!a.reader && !a.failed, "loop off ends at next boundary", file);
+    std::remove(file.c_str());
+    return g_failures ? 1 : 0;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 2 && std::strcmp(argv[1], "--ambience") == 0)
+        return ambienceTest();
     if (argc < 4)
     {
         std::fprintf(stderr, "usage: %s <BGM.CVM> <ffmpeg> <workdir> [--all] [tracks...]\n", argv[0]);

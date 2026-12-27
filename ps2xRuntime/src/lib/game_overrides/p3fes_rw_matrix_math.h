@@ -38,11 +38,30 @@ namespace p3fes_rw_matrix_math
         return bits == 0u || (bits >= 0x00800000u && bits <= 0x7F7FFFFFu);
     }
 
+    // One product and one sum in the vector unit: the guest code multiplies matrices there, and on ARM only that unit still rounds
+    // to the nearest when the game thread cuts results off (ps2_game_rounding.h).
+    inline float times(float a, float b)
+    {
+#if defined(__ARM_NEON) && !defined(P3FES_RW_MATRIX_FORCE_SCALAR)
+        return vget_lane_f32(vmul_f32(vdup_n_f32(a), vdup_n_f32(b)), 0);
+#else
+        return a * b;
+#endif
+    }
+    inline float plus(float a, float b)
+    {
+#if defined(__ARM_NEON) && !defined(P3FES_RW_MATRIX_FORCE_SCALAR)
+        return vget_lane_f32(vadd_f32(vdup_n_f32(a), vdup_n_f32(b)), 0);
+#else
+        return a + b;
+#endif
+    }
+
     inline bool safeMultiply(float a, float b, float &result)
     {
         if (!normalOrZero(a) || !normalOrZero(b))
             return false;
-        result = a * b;
+        result = times(a, b);
         if (!normalOrZero(result))
             return false;
         // A nonzero product rounded all the way to zero is an underflow path
@@ -65,7 +84,7 @@ namespace p3fes_rw_matrix_math
     {
         if (!normalOrZero(a) || !normalOrZero(b))
             return false;
-        result = a + b;
+        result = plus(a, b);
         return safeSumResult(a, b, result);
     }
 
@@ -163,12 +182,12 @@ namespace p3fes_rw_matrix_math
         for (unsigned column = 0; column < 4; ++column)
             for (unsigned component = 0; component < 3; ++component)
             {
-                const float x = second[component] * first[column * 4];
-                const float y = second[4 + component] * first[column * 4 + 1];
-                const float z = second[8 + component] * first[column * 4 + 2];
-                const float xy = x + y;
-                const float xyz = xy + z;
-                result[column * 4 + component] = column == 3 ? xyz + second[12 + component] : xyz;
+                const float x = times(second[component], first[column * 4]);
+                const float y = times(second[4 + component], first[column * 4 + 1]);
+                const float z = times(second[8 + component], first[column * 4 + 2]);
+                const float xy = plus(x, y);
+                const float xyz = plus(xy, z);
+                result[column * 4 + component] = column == 3 ? plus(xyz, second[12 + component]) : xyz;
             }
         out = result;
         return true;

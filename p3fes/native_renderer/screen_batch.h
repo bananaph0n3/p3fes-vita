@@ -92,19 +92,28 @@ public:
     static constexpr int kMaxPages = 3;
     static constexpr int kMaxTexture = 64;
 
+    AtlasAllocator() = default;
+    // Pages of another size, and in other units: the pages of the HD pictures count in DXT blocks.
+    explicit AtlasAllocator(int pageSize) : m_pageSize(pageSize) {}
+
     static bool eligible(std::uint32_t width, std::uint32_t height)
     {
         return width >= 1u && height >= 1u && width <= static_cast<std::uint32_t>(kMaxTexture) &&
                height <= static_cast<std::uint32_t>(kMaxTexture);
     }
 
+    // Frames a released slot rests before it is given out again: a backend that writes pages in place must not touch
+    // texels that a picture still on the GPU samples (three pictures at most are under way).
+    static constexpr std::uint64_t kReuseDelay = 5u;
+
     // A free slot of exactly this size when there is one (glyph rasters are all the same size), else shelf space.
-    AtlasSlot allocate(int w, int h)
+    // `frame`: the caller's frame number; without one, released slots are free at once.
+    AtlasSlot allocate(int w, int h, std::uint64_t frame = ~std::uint64_t{0})
     {
         for (std::size_t i = 0; i < m_free.size(); ++i)
-            if (m_free[i].w == w && m_free[i].h == h)
+            if (m_free[i].slot.w == w && m_free[i].slot.h == h && m_free[i].releasedAt + kReuseDelay <= frame)
             {
-                const AtlasSlot slot = m_free[i];
+                const AtlasSlot slot = m_free[i].slot;
                 m_free[i] = m_free.back();
                 m_free.pop_back();
                 return slot;
@@ -116,13 +125,13 @@ public:
                 m_pages.emplace_back();
             Page &p = m_pages[page];
             for (Shelf &shelf : p.shelves)
-                if (shelf.height >= cellH && shelf.height <= cellH + 8 && shelf.x + cellW <= kPageSize)
+                if (shelf.height >= cellH && shelf.height <= cellH + 8 && shelf.x + cellW <= m_pageSize)
                 {
                     const AtlasSlot slot{page, shelf.x + 1, shelf.y + 1, w, h};
                     shelf.x += cellW;
                     return slot;
                 }
-            if (p.nextY + cellH <= kPageSize && cellW <= kPageSize)
+            if (p.nextY + cellH <= m_pageSize && cellW <= m_pageSize)
             {
                 p.shelves.push_back({p.nextY, cellH, cellW});
                 const AtlasSlot slot{page, 1, p.nextY + 1, w, h};
@@ -133,10 +142,10 @@ public:
         return {};
     }
 
-    void release(const AtlasSlot &slot)
+    void release(const AtlasSlot &slot, std::uint64_t frame = 0u)
     {
         if (slot.valid())
-            m_free.push_back(slot);
+            m_free.push_back({slot, frame});
     }
 
     int pageCount() const { return static_cast<int>(m_pages.size()); }
@@ -157,8 +166,14 @@ private:
         std::vector<Shelf> shelves;
         int nextY = 0;
     };
+    int m_pageSize = kPageSize;
     std::vector<Page> m_pages;
-    std::vector<AtlasSlot> m_free;
+    struct Released
+    {
+        AtlasSlot slot;
+        std::uint64_t releasedAt;
+    };
+    std::vector<Released> m_free;
 };
 
 // (w + 2) x (h + 2) RGBA block: the texture with its edge texels replicated one texel outwards.

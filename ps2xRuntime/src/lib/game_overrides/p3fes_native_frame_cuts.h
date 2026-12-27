@@ -19,6 +19,8 @@ class PS2Runtime;
 //   P3FES_CUT_RWALLOC    RwMalloc/RwFree/RwCalloc         (0x104140/0x104280/0x104040)
 //   P3FES_CUT_DBPRT      H_Dbprt_Main                     (0x104420)
 //   P3FES_CUT_RS         _rwSkySetRenderState repeat gate (0x4D6B90); "verify" checks every dropped call
+//   P3FES_CUT_RS_FAST    short repeat path (default on, 0 or verify via the repeat gate)
+//   P3FES_CUT_RP         RpSkyRenderStateSet (default on, 0 or verify). Packet states need CUT_PKT on.
 //   P3FES_CUT_RS_EXACT   0 = off: the blend states (10, 11) are dropped when they would store what the driver's ALPHA
 //                        shadow already holds (reads the words themselves; the repeat gate cannot tell)
 //   P3FES_CUT_RS_TEX     RenderState(TEXTURERASTER, raster) answered natively when it needs no GS packet (texture path
@@ -42,6 +44,16 @@ namespace p3fes_native_frame_cuts
 
     // Periodic [p3fes-cuts] counter line (called with P3FES_RESOURCE_DIAG=1).
     void logCounters();
+
+    // Live switch for P3FES_CUT_RP and P3FES_CUT_RS_FAST, called on the guest thread: 0 off, 1 on, 2 verify.
+    void setStateMode(int mode);
+    // For native code that sets states: 0x4D6B90 (not state 1) and 0x4D7F60 (2 and 3) without a call. False: call the guest function.
+    bool setStateNow(uint8_t *ram, uint32_t state, uint32_t value);
+    bool setSkyStateNow(uint8_t *ram, uint32_t state, uint32_t value);
+    // True: setStateNow, setSkyStateNow and setTextureNow answer now.
+    bool statesNow();
+    // 0x4D6B90 (1, raster), also for a raster in graphics memory. False: nothing was changed.
+    bool setTextureNow(uint8_t *ram, uint32_t raster);
 
     // The C++-side cache of the render-state repeat gate (not part of guest RAM). Verify modes that rewind guest RAM
     // (p3fes_native_dialogue.cpp) save it before the first run and restore it before the second one.

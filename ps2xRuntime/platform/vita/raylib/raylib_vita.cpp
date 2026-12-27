@@ -4,6 +4,7 @@
 // 8b278bd46f7798f2391176d38f2ea98a3286b5b0.
 
 #include "raylib.h"
+#include "movie_display.h"
 
 #include <SDL2/SDL.h>
 #include <vitaGL.h>
@@ -39,31 +40,11 @@ namespace
 {
     std::atomic<uint32_t> g_shownHist[8];
     std::atomic<uint32_t> g_swaps{0}, g_shown{0}; // pictures handed to vitaGL / to the display
-    std::vector<uint32_t> g_softwareDisplay[3];
-    unsigned g_softwareDisplayIndex = 0u;
 }
 
 extern "C" int ps2x_vita_present_software_frame_rgba(const uint8_t *rgba, unsigned width, unsigned height)
 {
-    if (!rgba || width == 0u || height == 0u)
-        return -1;
-
-    // Vita display buffers may be smaller than the panel resolution (the SDK
-    // accepts any surface >= 480x272). Let the display scaler handle Sofdec's
-    // native 640x448 image instead of spending the EE thread on a 960x544
-    // nearest-neighbour resample every movie frame.
-    std::vector<uint32_t> &buffer = g_softwareDisplay[g_softwareDisplayIndex++ % 3u];
-    buffer.resize(static_cast<size_t>(width) * height);
-    std::memcpy(buffer.data(), rgba, static_cast<size_t>(width) * height * 4u);
-
-    SceDisplayFrameBuf frame{};
-    frame.size = sizeof(frame);
-    frame.base = buffer.data();
-    frame.pitch = width;
-    frame.pixelformat = SCE_DISPLAY_PIXELFORMAT_A8B8G8R8;
-    frame.width = width;
-    frame.height = height;
-    return sceDisplaySetFrameBuf(&frame, SCE_DISPLAY_SETBUF_NEXTFRAME);
+    return vita_movie::present(rgba, width, height);
 }
 
 // Round 110 (SOTC_PACE110): each picture shown on the refresh its game time
@@ -79,8 +60,8 @@ extern "C" int ps2x_vita_present_software_frame_rgba(const uint8_t *rgba, unsign
 // so it stays on screen as long as the game's time moved. A picture that comes
 // after its slot is shown at the next refresh and the slots go on from it (one
 // interval longer, none shorter after it). Latency: the slots aim at the floor
-// A = the least arrival latency (swap + 2 refreshes - release) of the last 64
-// pictures. After a hitch (a release gap or 12+ refreshes on screen, or a
+// A = the usual arrival latency (swap + 2 refreshes - release) of the last 64
+// pictures (State::floor). After a hitch (a release gap or 12+ refreshes on screen, or a
 // picture 6+ refreshes late) the pictures queued behind it are shown a refresh
 // apart (at least) until the latency is back at A ("catch-up": the hitch is the
 // glitch, nothing after it); otherwise, when 6 pictures in a row were already
@@ -137,6 +118,7 @@ namespace pace110
     thread_local uint32_t t_tag = 0;
 
     std::atomic<int> g_minHold{1}; // SetTargetFPS: 1, 2 (30 fps cap), 3 (Steady 20)
+    bool g_usual = true;           // P3FES_PACE_USUAL: see State::floor
     std::atomic<int> g_ab{1};      // SOTC_AB_FLAG pace110: off in its windows
     int envInt(const char *name, int def)
     {
@@ -151,6 +133,7 @@ namespace pace110
         // A pull: after this many pictures in a row that were already queued when the one before
         // them went on screen (ready a whole interval early: the slots run later than needed).
         g_calmNeed = envInt("SOTC_PACE110_CALM", 6);
+        g_usual = envInt("P3FES_PACE_USUAL", 1) != 0;
         g_traceMax = envInt("SOTC_PACE110_TRACE", 0);
     }
     int setting() { return g_setting; } // SOTC_PACE110 (0 / 1)
@@ -214,10 +197,23 @@ namespace pace110
         int64_t dtShown = 0;
         uint32_t floor() const
         {
-            uint32_t m = ~0u;
-            for (uint32_t i = 0; i < std::min<uint32_t>(arrN, 64u); ++i)
-                m = std::min(m, arr[i]);
-            return arrN ? m : 0u;
+            // What three of four pictures reach, at most two refreshes above the quickest one: aiming at the quickest
+            // itself, each pull (a picture of one refresh) used up what the next slower picture needed (one of three).
+            const uint32_t n = std::min<uint32_t>(arrN, 64u);
+            if (n == 0u)
+                return 0u;
+            uint32_t least = ~0u, seen[16] = {};
+            for (uint32_t i = 0; i < n; ++i)
+            {
+                least = std::min(least, arr[i]);
+                ++seen[std::min(arr[i], 15u)];
+            }
+            if (!g_usual)
+                return least;
+            uint32_t usual = 0u;
+            for (uint32_t sum = seen[0]; sum * 4u < n * 3u && usual < 15u;)
+                sum += seen[++usual];
+            return std::clamp(usual, least, least + 2u);
         }
     } g_st;
 
@@ -320,8 +316,16 @@ namespace pace110
             nRel = static_cast<int>(static_cast<double>(relUs - st.relUs) / kVBlankUs + 0.5);
         uint64_t T = 0;
         bool reset = false, pulled = false, late = false;
+        const uint32_t A = st.floor();
         if (nRel >= 1 && nRel <= 8)
+        {
             T = st.T + static_cast<uint64_t>(std::max(nRel, hold));
+            // A frame that took a little longer (3 refreshes) is mostly followed by one that catches up (1), which has to stay
+            // for `hold` all the same. Taking both as they come showed 3 and 2, a refresh later each time, until a pull (1).
+            // What this picture has in hand above the usual latency takes the wobble up: both stay for `hold`.
+            if (g_usual && pace && A && nRel > hold && nRel <= hold + 2)
+                T = std::max(st.T + static_cast<uint64_t>(hold), std::min<uint64_t>(T, relVc + A));
+        }
         else
         {
             T = std::max(entry + 1u, st.haveS ? st.S + static_cast<uint64_t>(hold) : 0u);
@@ -330,7 +334,6 @@ namespace pace110
         // After a hitch the queued pictures are shown a refresh apart (at least) until the latency is
         // back at the floor: the catch-up rides on the hitch, not spread over later pictures as pulls.
         bool caught = false;
-        const uint32_t A = st.floor();
         if (pace && tagged && A)
         {
             if (reset && nRel != 0)
@@ -906,11 +909,24 @@ void InitWindow(int, int, const char *)
         vglCeloDepthTiled(std::atoi(e) != 0 ? 1 : 0);
         std::fprintf(stderr, "[vita] vitaGL depth / stencil surfaces %s (SOTC_VGL_DEPTH_TILED=%s)\n", std::atoi(e) != 0 ? "tiled" : "linear", e);
     }
+    // Smooth edges (MSAA): 2 or 4 samples, resolved in the tiles of the GPU. The whole of vitaGL is set up for it, so the choice in the
+    // test menu (live request `smooth n`) counts from the next start on. P3FES_MSAA=0/2/4 goes before it.
+    int samples = 2; // on the Vita the GPU then takes 18 ms for a room (14 before) and 28 to 33 in Tartarus
+    if (const char *e = std::getenv("P3FES_MSAA"))
+        samples = std::atoi(e);
+    else if (std::FILE *file = std::fopen("ux0:data/p3fes/smoothing.txt", "r"))
+    {
+        if (std::fscanf(file, "%d", &samples) != 1)
+            samples = 2;
+        std::fclose(file);
+    }
+    const SceGxmMultisampleMode smooth = samples == 4 ? SCE_GXM_MULTISAMPLE_4X : samples == 2 ? SCE_GXM_MULTISAMPLE_2X : SCE_GXM_MULTISAMPLE_NONE;
+    std::fprintf(stderr, "[vita] smooth edges: %d samples\n", samples == 4 || samples == 2 ? samples : 1);
     const char *pools = std::getenv("SOTC_VGL_POOLS");
     if (pools && std::strcmp(pools, "console") == 0)
     {
         std::fprintf(stderr, "[vita] SOTC_VGL_POOLS=console: vitaGL pools of RAM 16, CDRAM 96, phycont 14 MB; 12 MB reserved for video\n");
-        vglInitWithCustomSizes(immediateKb * 1024, width, height, 16 * 1024 * 1024, 96 * 1024 * 1024, 14 * 1024 * 1024, 0, SCE_GXM_MULTISAMPLE_NONE);
+        vglInitWithCustomSizes(immediateKb * 1024, width, height, 16 * 1024 * 1024, 96 * 1024 * 1024, 14 * 1024 * 1024, 0, smooth);
     }
     else
         // Reserve 20 MiB of PHYCONT for AVPlayer's decoder/frame buffers. On
@@ -918,7 +934,7 @@ void InitWindow(int, int, const char *)
         // and then one contiguous 10 MiB block; with a 12 MiB reserve the
         // second request failed (0x80024302) and no movie ever played.
         vglInitWithCustomThreshold(immediateKb * 1024, width, height, 96 * 1024 * 1024, 0, 20 * 1024 * 1024, 0x8C6000 /* the common dialog share, as vglInitExtended */,
-                                   SCE_GXM_MULTISAMPLE_NONE);
+                                   smooth);
     bootMark("window: vitaGL up");
     pace110::init();
     vglSetDisplayCallback(pace110::show); // round 107: the shown pictures' intervals ([cap20]); round 110: the pacing

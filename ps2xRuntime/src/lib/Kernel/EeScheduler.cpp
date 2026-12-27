@@ -1,3 +1,4 @@
+#include "ps2_game_rounding.h"
 #include <utility>
 #include <string>
 #include "runtime/ee_scheduler.h"
@@ -24,8 +25,7 @@
 
 
 extern std::atomic<uint32_t> g_ps2EeSampleCurrent;
-// PS2X_FRAME_LIST=<ms> (with PS2X_FRAME_HIST=1): one [fdip] line for every game frame whose wall time reaches <ms> or
-// whose CPU time reaches 85 % of it, with the time it sat in the scheduler's waits and in IOP syncs. The frame number is
+// PS2X_FRAME_LIST=<ms> (with PS2X_FRAME_HIST=1): one [fdip] line for every game frame whose wall time reaches <ms>, with the time it sat in the scheduler's waits and in IOP syncs. The frame number is
 // published for the EE sampler (PS2X_EE_SAMPLE_FRAMES), which prints the functions of the same frames.
 std::atomic<uint64_t> g_ps2FrameSeq{0u};
 // Sentinels the waits publish as "current function" for the EE sampler (bit 1 = native tag, so they read as such).
@@ -37,9 +37,44 @@ extern "C" void ps2xIopFrameCounters(uint64_t *out); // ps2_iop_host.cpp: syncs,
 #include <psp2/kernel/threadmgr.h>
 #endif
 
+// Display pacing: the number of the game frame being worked on, counted where its work begins (after the frame cap's
+// sleep, so right behind a vblank). The native renderer writes it on the frame's picture (p3fes_native_present.cpp) and
+// the Vita's display callback shows the pictures as far apart as their frames began (raylib_vita.cpp, pace110). Before,
+// each picture was shown at the next refresh after it was ready: with the same steady 30 frames/s from the game, 12 % of
+// the pictures stayed for three refreshes and 15 % for one, because the work per frame changes (fast44prof-1.log).
+std::atomic<uint32_t> g_ps2FrameRelease{0u};
+extern "C" uint32_t ps2xFrameAgeUs(); // microseconds since then
+#if defined(__vita__)
+extern "C" void ps2x_vita_pace_release(uint32_t seq, uint32_t prevDtUs); // raylib_vita.cpp
+#endif
+namespace
+{
+    void frameHistFrame();
+    bool frameHistOn();
+    std::chrono::steady_clock::time_point g_frameBegan{}; // game thread only
+    void frameBegins()
+    {
+        if (frameHistOn()) frameHistFrame();
+        g_frameBegan = std::chrono::steady_clock::now();
+        uint32_t seq = g_ps2FrameRelease.load(std::memory_order_relaxed) + 1u;
+        if (seq == 0u) seq = 1u; // 0 = no number
+#if defined(__vita__)
+        ps2x_vita_pace_release(seq, 0u);
+#endif
+        g_ps2FrameRelease.store(seq, std::memory_order_release);
+    }
+}
+extern "C" uint32_t ps2xFrameAgeUs()
+{
+    const auto age = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - g_frameBegan).count();
+    return age < 0 || age > 1000000 ? 1000000u : static_cast<uint32_t>(age);
+}
+
 // PS2X_FRAME_HIST=1: per game frame (the main-loop counter at 0x7CE10C), wall time against the thread's own
 // CPU time and the time it sat in the scheduler's waits, summed per 5 s as a histogram by field count
 // ([fhist] lines). Timestamps use sceKernelGetProcessTimeWide on the Vita (steady_clock costs ~6 us there).
+extern std::atomic<bool> g_ps2Measuring; // ps2_runtime.cpp
+
 namespace
 {
     bool frameHistOn()
@@ -67,7 +102,7 @@ namespace
         return 0u;
     }
     // Wall time inside the scheduler's blocking waits, by kind (executor thread only).
-    uint64_t g_fhPacingUs = 0u, g_fhEventUs = 0u, g_fhPacingCount = 0u, g_fhEventCount = 0u;
+    uint64_t g_fhPacingUs = 0u, g_fhEventUs = 0u, g_fhPacingCount = 0u, g_fhEventCount = 0u, g_fhExpiredCount = 0u;
     uint64_t g_fhCapFields = 0u;
     // Host-thread hand-off waits (p3fes_native_present producer side), added through ps2xFrameHistAddLock.
     uint64_t g_fhLockUs = 0u, g_fhIoUs = 0u, g_fhIoCount = 0u, g_fhIoBytes = 0u, g_fhLastIo = 0u, g_fhDynUs = 0u, g_fhDynCount = 0u, g_fhLastDynUs = 0u, g_fhLastDynCount = 0u, g_fhHashUs = 0u, g_fhHashCount = 0u, g_fhLastHashUs = 0u, g_fhLastHashCount = 0u;
@@ -86,10 +121,10 @@ namespace
     double frameListMs()
     {
         static const double v = [] { const char *e = std::getenv("PS2X_FRAME_LIST"); return e ? std::atof(e) : 0.0; }();
-        return v;
+        return g_ps2Measuring.load(std::memory_order_relaxed) ? v : 0.0;
     }
     uint64_t g_fhIopLast[5] = {0, 0, 0, 0, 0};
-    uint64_t g_fhLastWall = 0u, g_fhLastRun = 0u, g_fhLastTick = 0u, g_fhWindowStart = 0u;
+    uint64_t g_fhLastWall = 0u, g_fhLastRun = 0u, g_fhWindowStart = 0u;
     uint64_t g_fhLastPace = 0u, g_fhLastEvt = 0u, g_fhLastLock = 0u, g_fhLastCap = 0u;
     double g_fhWorstWall = 0.0, g_fhWorstCpu = 0.0, g_fhPrintMs = 0.0;
 
@@ -114,7 +149,11 @@ namespace
         }
     };
 
-    void frameHistFrame(uint64_t tick, bool capped)
+    // From the beginning of one frame's work to the beginning of the next one's (frameBegins), so an on-time frame is two
+    // fields whatever its work was. Up to fast45 this was counted from one advance of the frame counter to the next, with
+    // the cap's sleep at the start of the frame: a 30 ms frame after a 14 ms one read "50 ms, 19 of them waiting" and the
+    // next one 17 ms, though both began on time (1,123 of the 1,300 [fdip] lines of fast44prof-1.log in play).
+    void frameHistFrame()
     {
         const uint64_t wall = fhNowUs(), run = fhRunUs();
         if (g_fhLastWall != 0u)
@@ -137,7 +176,7 @@ namespace
             const double listMs = frameListMs();
             uint64_t iop[5];
             ps2xIopFrameCounters(iop);
-            if (listMs > 0.0 && (wallMs >= listMs || cpuMs >= listMs * 0.85))
+            if (listMs > 0.0 && wallMs >= listMs) // not by CPU time: the Vita counts it only when threads change
             {
                 std::fprintf(stderr, "[fdip] seq=%llu t=%.3f wall=%.1f cpu=%.1f pace=%.1f event=%.1f lock=%.1f io=%.1f iop-sync n=%llu wait=%.2f tail=%.2f hold=%.2f tail-ee-ms=%.2f\n",
                              static_cast<unsigned long long>(g_ps2FrameSeq.load(std::memory_order_relaxed)), wall / 1e6, wallMs, cpuMs,
@@ -149,8 +188,7 @@ namespace
             for (int i = 0; i < 5; ++i) g_fhIopLast[i] = iop[i];
         }
         g_ps2FrameSeq.fetch_add(1u, std::memory_order_relaxed);
-        (void)tick; (void)capped;
-        g_fhLastWall = wall; g_fhLastRun = run; g_fhLastTick = tick;
+        g_fhLastWall = wall; g_fhLastRun = run;
         g_fhLastPace = g_fhPacingUs; g_fhLastEvt = g_fhEventUs; g_fhLastLock = g_fhLockUs; g_fhLastCap = g_fhCapFields; g_fhLastIo = g_fhIoUs;
         if (g_fhWindowStart == 0u) g_fhWindowStart = wall;
         static const uint64_t windowUs = [] {
@@ -180,6 +218,12 @@ namespace
                 std::fprintf(stderr, "[fhist]   vsync-slip: %llu frames released early, %.1f ms saved\n",
                              static_cast<unsigned long long>(g_slipCount - lastCount), (g_slipSavedUs - lastSaved) / 1000.0);
                 lastCount = g_slipCount; lastSaved = g_slipSavedUs;
+            }
+            {
+                static uint64_t lastWaits = 0u, lastExpired = 0u;
+                std::fprintf(stderr, "[fhist]   event waits: %.1f/frame, already due and left out: %.1f/frame\n",
+                             total ? double(g_fhEventCount - lastWaits) / total : 0.0, total ? double(g_fhExpiredCount - lastExpired) / total : 0.0);
+                lastWaits = g_fhEventCount; lastExpired = g_fhExpiredCount;
             }
             std::fprintf(stderr, "[fhist]   dynamic geometry: %.2f rebuilds/frame, %.2f ms/frame\n",
                          total ? double(g_fhDynCount - g_fhLastDynCount) / total : 0.0, total ? (g_fhDynUs - g_fhLastDynUs) / 1000.0 / total : 0.0);
@@ -347,6 +391,7 @@ namespace
     // 29.97 and the audio fell 0.1% behind (from god-of-war-recomp, vblank-ntsc).
     constexpr auto kVBlankPeriod = std::chrono::nanoseconds(16683350);
     constexpr auto kVBlankDuration = std::chrono::microseconds(500);
+    std::atomic<int> g_turbo{1}; // tests only: the game clock runs this many times faster than real time
     constexpr uint64_t kAlarmTickMicroseconds = 64u;
     constexpr uint32_t kDebugPublishDispatchInterval = 4096u;
 
@@ -597,7 +642,7 @@ void EeScheduler::run()
                 // Frame cap: sleep until the next vblank. Waking sets $v0 (a wait's return value); put it back.
                 const __m128i savedV0 = running->activeContext().r[2];
                 running->wait = EeWaitState{EeWaitReason::VSync, EeVSyncWait{g_frameCapAfterTick, 0},
-                                            [savedV0](R5900Context &ctx) { ctx.r[2] = savedV0; }};
+                                            [savedV0](R5900Context &ctx) { ctx.r[2] = savedV0; frameBegins(); }};
                 running->status = running->suspendCount == 0 ? EeThreadStatus::Waiting : EeThreadStatus::WaitingSuspended;
                 g_frameCapThread = 0;
                 m_currentThreadId = 0;
@@ -605,7 +650,10 @@ void EeScheduler::run()
                 continue;
             }
             if (running->id == g_frameCapThread)
-                g_frameCapThread = 0;
+            {
+                g_frameCapThread = 0; // the vblank it was to wait for is here already
+                frameBegins();
+            }
         }
         R5900Context &context = running->activeContext();
         if (m_debugPublishCountdown == 0u)
@@ -749,6 +797,7 @@ void EeScheduler::run()
             // starts from the function that is actually (re)entered.
             g_ps2EeSampleCurrent.store(context.pc, std::memory_order_relaxed);
             loadSharedVu0Random(context);
+            ps2_game_rounding::keep();
 #if defined(PS2X_P3FES_FRAME_TRACE)
             {
                 p3fes_frame_trace::GuestScope frameTraceScope(context.pc, 0u, true);
@@ -890,7 +939,6 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
         if (count != cap.lastCount)
         {
             const uint64_t tick = m_vsyncTick;
-            if (frameHistOn()) frameHistFrame(tick, false);
             if (vsyncSlipOn())
             {
                 g_slipFrameStart = std::chrono::steady_clock::now();
@@ -919,6 +967,7 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
             else
             {
                 cap.lastTick = tick;
+                frameBegins();
             }
             cap.lastCount = count;
             cap.primed = true;
@@ -2641,11 +2690,11 @@ void EeScheduler::processDueDeadlines()
                 if (hostBase + catchUpFields * kVBlankPeriod < hostNow)
                     hostBase = hostNow;
                 scheduleEvent(scheduled.deadlineCycle + kVBlankDurationCycles,
-                              hostBase + kVBlankDuration,
+                              hostBase + kVBlankDuration / g_turbo.load(std::memory_order_relaxed),
                               EeEvent{EeEventType::VBlankEnd, 0, m_vsyncTick + 1u});
                 g_nextVBlankStartCycle = scheduled.deadlineCycle + kVBlankPeriodCycles;
                 scheduleEvent(scheduled.deadlineCycle + kVBlankPeriodCycles,
-                              hostBase + kVBlankPeriod,
+                              hostBase + kVBlankPeriod / g_turbo.load(std::memory_order_relaxed),
                               EeEvent{EeEventType::VBlankStart, 0, 0});
             }
             processEvent(scheduled.event);
@@ -2823,6 +2872,11 @@ void EeScheduler::writeGuestU32(uint32_t address, uint32_t value)
     std::memcpy(m_rdram + physical, &value, sizeof(value));
 }
 
+void ps2SetTurbo(int times) // live request `turbo` (p3fes_debug_warp.cpp)
+{
+    g_turbo.store(times < 1 ? 1 : times > 8 ? 8 : times, std::memory_order_relaxed);
+}
+
 void EeScheduler::waitForEvent()
 {
     ps2_perf::Scope perf(ps2_perf::Bucket::GuestWait);
@@ -2905,10 +2959,20 @@ void EeScheduler::waitForEvent()
         }
     }
 
-    FhScopedWait fhWait(g_fhEventUs, g_fhEventCount);
-    const bool signaled = m_eventCv.wait_until(lock, hostDeadline, [this]()
-                                               { return !m_events.empty() ||
-                                                        m_stopRequested.load(std::memory_order_acquire); });
+    // A game frame that is late finds every one of these deadlines in the past (the sound drivers' timer ticks, many a
+    // frame). A timed wait that has already run out still goes through the kernel on a Vita: 2 to 3 ms of every late
+    // frame. The queue was empty above and the lock is held, so the answer is known. PS2X_SKIP_EXPIRED_WAITS=0 waits.
+    static const bool skipExpired = [] { const char *v = std::getenv("PS2X_SKIP_EXPIRED_WAITS"); return !(v && *v == '0'); }();
+    bool signaled = false;
+    if (!skipExpired || hostDeadline > std::chrono::steady_clock::now())
+    {
+        FhScopedWait fhWait(g_fhEventUs, g_fhEventCount);
+        signaled = m_eventCv.wait_until(lock, hostDeadline, [this]()
+                                        { return !m_events.empty() ||
+                                                 m_stopRequested.load(std::memory_order_acquire); });
+    }
+    else
+        ++g_fhExpiredCount;
     ++(signaled ? g_dbgWaitSignaled : g_dbgWaitTimeout);
     if (!signaled)
     {
