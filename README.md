@@ -56,6 +56,7 @@ Some places before and after, on the same console:
 | Tartarus, floor 215 | 23 to 30 fps | 28 to 30 fps |
 
 [Video Showcase](https://youtu.be/bQiiX6mrYFQ)
+
 ## What is new in this fork
 
 **Picture**
@@ -73,7 +74,6 @@ Some places before and after, on the same console:
 - **Direct party control (optional).** Give every party member their own orders, from a new "Direct Commands" entry in
   Tactics. The game asks when you start a New Game, and you can switch it with TRIANGLE on the title menu. The original
   has no direct control, and that stays the default.
-- A fight that could hang for good, and story scenes that froze on certain sounds, are fixed.
 
 **Testing**
 - A story bot inside the port plays the game by itself, keeps a log per day, and restarts from its last save.
@@ -87,9 +87,10 @@ Some places before and after, on the same console:
 - [x] Title screen, New Game, saving and loading
 - [x] School, dorm, city, Tartarus and battles
 - [x] *The Journey*, first day to credits 
-- [x] All eleven full moon nights run and measured on a real Vita (the last one: its fight)
+- [x] All eleven full moon nights run and measured on a real Vita
 
 ## Installing
+
 This port requires libshacccg.suprx (check ur0:data, if not there use [ShaRKF00D](https://github.com/OsirizX/ShaRKF00D)) and [CapUnlocker](https://github.com/GrapheneCt/CapUnlocker)
 1. Place your **iso** of Shin Megami Tensei: Persona 3 FES SLUS-21621 in:
 
