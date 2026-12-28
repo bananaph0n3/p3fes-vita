@@ -90,7 +90,7 @@ Some places before and after, on the same console:
 - [x] All eleven full moon nights run and measured on a real Vita (the last one: its fight)
 
 ## Installing
-
+This port requires libshacccg.suprx (check ur0:data, if not there use [ShaRKF00D](https://github.com/OsirizX/ShaRKF00D)) and [CapUnlocker](https://github.com/GrapheneCt/CapUnlocker)
 1. Place your **iso** of Shin Megami Tensei: Persona 3 FES SLUS-21621 in:
 
   ux0:data/p3fes
