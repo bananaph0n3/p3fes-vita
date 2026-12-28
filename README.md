@@ -55,6 +55,7 @@ Some places before and after, on the same console:
 | School lobby by day, without a crowd | 25 fps | 30 fps |
 | Tartarus, floor 215 | 23 to 30 fps | 28 to 30 fps |
 
+[Video Showcase](https://youtu.be/bQiiX6mrYFQ)
 ## What is new in this fork
 
 **Picture**
