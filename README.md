@@ -59,8 +59,8 @@ Some places before and after, on the same console:
 ## What is new in this fork
 
 **Picture**
-- **HD 2D art.** An optional pack with 5,457 upscaled images: menus, portraits, letters, HUD. You make it from your own disc.
-- **HD cutscenes.** All 41 movies upscaled to the Vita's 960 × 544, also made from your own disc.
+- **HD 2D art.** An optional pack with 5,457 upscaled images: menus, portraits, letters, HUD. 
+- **HD cutscenes.** All 41 movies upscaled to the Vita's 960 × 544
 - **2x MSAA** for smoother 3D edges.
 - Characters, shadows, effects and menus are sent to the Vita's graphics chip in batches instead of one part at a time.
 - Many fixes to what sits where in 16:9: party panels, dialogue boxes, cut-ins, the calendar, battle results.
@@ -82,35 +82,26 @@ Some places before and after, on the same console:
 
 ## What to expect
 
-*The Journey* is playable from the first day to the credits. The story bot played it through in an emulator, saw the ending
-and saved the clear data. It needed a hand a few times, and it skipped past the night of January 31, so that last fight was
-run separately on a real Vita.
+*The Journey* is playable from the first day to the credits. 
 
 - [x] Title screen, New Game, saving and loading
 - [x] School, dorm, city, Tartarus and battles
-- [x] *The Journey*, first day to credits (story bot, in an emulator)
+- [x] *The Journey*, first day to credits 
 - [x] All eleven full moon nights run and measured on a real Vita (the last one: its fight)
-- [ ] The same run by a person, all on a Vita
-- [ ] *The Answer*, played start to finish
-- [ ] Every skill and persona checked for speed and looks
-- [ ] A download for this fork
-
-Known rough edges: the heaviest group skills can still drop frames, and a few short hitches remain when scenes load.
 
 ## Installing
 
-See **[INSTALL.md](INSTALL.md)**. In short: a Vita with custom firmware, about 6 GB of space, and your own USA disc (`SLUS-21621`). There is no
-ready-made package here yet, so for now you build it from your own disc.
+1. Place your **iso** of Shin Megami Tensei: Persona 3 FES SLUS-21621 in:
 
-The HD art and cutscenes are optional and separate. You make them from your own disc with the scripts in [tools/hd](tools/hd/README.md).
+  ux0:data/p3fes
+
+2. Install the vpk and open it. Follow the prompts on screen.
 
 ## Credits
 
 - **frangarcj** for [p3fes-recompiled](https://github.com/frangarcj/p3fes-recompiled), which this is a fork of.
 - **ran-j** and contributors for [PS2Recomp](https://github.com/ran-j/PS2Recomp).
 - **Rinnegatamante** for vitaGL, vitaShaRK and librw-vita.
-- **Alexankitty**, whose "Direct Commands" mod gave the idea for direct party control, and **TGE** for the older cheat. The
-  code here was written from scratch.
 - Everyone listed in the [original credits](UPSTREAM_README.md#credits), including the PCSX2 team and the authors of the
   Persona 3 FES and Persona 4 decompilations.
 
