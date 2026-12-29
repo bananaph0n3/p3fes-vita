@@ -44,9 +44,6 @@ recorded on a PS Vita.
 | August 6 | 29.6 | | January 31 | 29.7 |
 | September 5 | 29.6 | | | |
 
-<sub>Each night was measured with the build of that day, played by the port's own test bot. January 31 covers the last fight
-only. Loading screens are included, and short dips below these averages still happen.</sub>
-
 Some places before and after, on the same console:
 
 | Place | Before | After |
