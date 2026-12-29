@@ -135,6 +135,76 @@ namespace ps2x
         size_t m_usedCount = 0;
         size_t m_freeCount = 0;
     };
+
+    // The memory of the game with an area of its own for the pages of its object pools (RenderWare's free lists). Such a page stays as
+    // long as one object in it is in use, often for hours, and wherever it came to lie it cut the free memory in two: after 90 minutes
+    // 9 MB were free but no piece was larger than 1.4 MB, and a scene waited for ever for its memory. Now the pages lie together at the
+    // lower end. Either part helps out when the other one is full.
+    class GuestHeapParts
+    {
+    public:
+        explicit GuestHeapParts(GuestHeap &rest) : m_rest(rest) {}
+
+        // Sizes with the 16 bytes that the game's own allocator puts in front.
+        static bool isPoolPage(uint32_t size)
+        {
+            switch ((size + 15u) & ~15u)
+            {
+            case 2672u: case 5616u: case 8816u: case 12352u: case 17904u: case 18496u: case 33392u: case 67120u: return true;
+            default: return false;
+            }
+        }
+
+        // [base, base + pools) for the pages; 0, or a heap less than four times as large: no such area.
+        void reset(uint32_t base, uint32_t limit, uint32_t pools)
+        {
+            m_split = limit > base && (limit - base) / 4u >= pools ? base + (pools & ~15u) : base;
+            m_pools.reset(base, m_split);
+            m_rest.reset(m_split, limit);
+        }
+
+        uint32_t allocate(uint32_t size, uint32_t alignment)
+        {
+            GuestHeap &first = isPoolPage(size) ? m_pools : m_rest, &second = isPoolPage(size) ? m_rest : m_pools;
+            const uint32_t at = first.allocate(size, alignment);
+            return at ? at : second.allocate(size, alignment);
+        }
+
+        bool free(uint32_t addr) { return part(addr).free(addr); }
+
+        GuestHeap::ReallocResult reallocate(uint32_t addr, uint32_t newSize, uint32_t alignment)
+        {
+            GuestHeap &here = part(addr);
+            GuestHeap::ReallocResult result = here.reallocate(addr, newSize, alignment);
+            const uint32_t oldSize = result.addr ? 0u : here.usedBlockSize(addr);
+            if (oldSize == 0u)
+                return result;
+            if (const uint32_t at = (&here == &m_pools ? m_rest : m_pools).allocate(newSize, alignment))
+            {
+                here.free(addr);
+                result = {at, addr, oldSize < newSize ? oldSize : newSize};
+            }
+            return result;
+        }
+
+        bool anyUsed() const { return m_pools.anyUsed() || m_rest.anyUsed(); }
+        uint32_t highWater() const { return m_rest.anyUsed() || !m_pools.anyUsed() ? m_rest.highWater() : m_pools.highWater(); }
+        uint32_t split() const { return m_split; }
+        const GuestHeap &pools() const { return m_pools; }
+
+        template <class Visit>
+        void each(const Visit &visit) const
+        {
+            m_pools.each(visit);
+            m_rest.each(visit);
+        }
+
+    private:
+        GuestHeap &part(uint32_t addr) { return addr < m_split ? m_pools : m_rest; }
+        GuestHeap m_pools;
+        GuestHeap &m_rest;
+        uint32_t m_split = 0u;
+    };
 }
 
 #endif

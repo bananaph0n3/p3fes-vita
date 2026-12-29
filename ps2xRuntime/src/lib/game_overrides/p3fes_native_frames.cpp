@@ -25,7 +25,7 @@ constexpr U kTask = 0x193EC0u, kTaskCall = 0x19405Cu, kTaskReturn = 0x194064u; /
 constexpr U kFadeReturn = 0x108BF8u; // the call at 0x108BF0
 constexpr U kFighterMoves = 0x280DA0u;
 constexpr U kSyncDirty = 0x4CF340u, kDirtyFrames = 0x96012Cu; // _rwFrameSyncDirty and its list
-Fn g_sync, g_addTime, g_soundControl, g_children, g_task, g_fighterMoves, g_syncDirty;
+Fn g_sync, g_addTime, g_soundControl, g_children, g_task, g_fighterMoves, g_syncDirty, g_pictures[3];
 bool g_enabled = true, g_quickTrees = true, g_quickDirty = true; // P3FES_QUICK_TREES=0, P3FES_QUICK_CAMERA_FRAMES=0, live request `new`
 unsigned long long g_quick, g_again; // world matrices made in the walk below, and those of them that were made again
 unsigned long long g_dirtyTrees, g_dirtyMatrices, g_dirtyCalls, g_dirtyGuest; // at a camera begin: trees, matrices, calls of attached objects, branches for the guest
@@ -705,6 +705,19 @@ void fighterMovesHook(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
         ++g_turnsEnded;
     }
 }
+
+// Time of a movement in pictures (now, its length, the length of another): seconds / (1/30), and the game compares the whole
+// number. The PS2 rounds a division to the nearest number, only its sums and products are cut off (PCSX2 does the same).
+// Cut off, 1.4666667 s are 43.999996 pictures: the swing of a weapon that ends at picture 44 never ended, and the game waited
+// for ever. See ps2_game_rounding.h.
+template <int N> void picturesHook(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+{
+    const U back = getRegU32(ctx, 31), gp = getRegU32(ctx, 28);
+    g_pictures[N](ram, ctx, runtime);
+    const float second = inRam(gp - 0x7F1Cu, 4u, 4u) ? real(ram, gp - 0x7F1Cu) : 0.0f;
+    if (ctx->pc == back && second > 0.0f) // f1: the seconds
+        ctx->f[0] = ps2_game_rounding::quotient(ctx->f[1], second);
+}
 }
 
 bool install(PS2Runtime &runtime)
@@ -728,8 +741,10 @@ bool install(PS2Runtime &runtime)
     const bool search = bind(kChildren, &childrenHook, g_children);
     const bool tasks = bind(kTask, &taskHook, g_task);
     const bool turns = bind(kFighterMoves, &fighterMovesHook, g_fighterMoves);
+    const bool pictures = bind(0x318990u, &picturesHook<0>, g_pictures[0]) && bind(0x318870u, &picturesHook<1>, g_pictures[1]) &&
+                          bind(0x318910u, &picturesHook<2>, g_pictures[2]);
     const bool dirty = bind(kSyncDirty, &syncDirtyHook, g_syncDirty);
-    return frames && animations && sound && search && tasks && turns && dirty;
+    return frames && animations && sound && search && tasks && turns && dirty && pictures;
 }
 
 void setQuickTrees(bool on) { g_quickTrees = on; }

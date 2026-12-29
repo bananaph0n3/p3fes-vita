@@ -1,4 +1,5 @@
 #include "p3fes_hd_textures.h"
+#include "p3fes_disc_films.h"
 
 #include <algorithm>
 #include <array>
@@ -13,6 +14,9 @@
 #include <list>
 #include <mutex>
 #include <sys/stat.h>
+#if defined(_WIN32)
+#include <direct.h>
+#endif
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -586,11 +590,18 @@ bool open()
         g_on = false;
     const char *diag = std::getenv("P3FES_HD_DIAG");
     g_diag = diag && *diag == '1';
-    std::FILE *file = std::fopen(kIndex, "rb");
+    // One file with the index and the pictures: any *.pak that begins with "P3FA". Or hd.idx and hd.pak, as earlier versions had them.
+#if defined(PLATFORM_VITA)
+    static const std::string single = p3fes_disc_films::packPath("ux0:data/p3fes/", "P3FA");
+#else
+    static const std::string single;
+#endif
+    const char *const index = single.empty() ? kIndex : single.c_str(), *const pack = single.empty() ? kPack : index;
+    std::FILE *file = std::fopen(index, "rb");
     if (!file)
         return false;
     std::uint32_t head[4] = {};
-    bool good = std::fread(head, 4u, 4u, file) == 4u && std::memcmp(head, "P3HD", 4u) == 0 && head[1] == 1u && head[2] != 0u && head[2] <= 65536u;
+    bool good = std::fread(head, 4u, 4u, file) == 4u && std::memcmp(head, single.empty() ? "P3HD" : "P3FA", 4u) == 0 && head[1] == 1u && head[2] != 0u && head[2] <= 65536u;
     if (good)
     {
         g_index.resize(head[2]);
@@ -598,8 +609,8 @@ bool open()
                std::is_sorted(g_index.begin(), g_index.end(), [](const Entry &a, const Entry &b) { return a.hash < b.hash; });
     }
     std::fclose(file);
-    g_pack = good ? std::fopen(kPack, "rb") : nullptr;
-    std::fprintf(stderr, "[p3fes-hd] %s: %u pictures, %s\n", kIndex, static_cast<unsigned>(head[2]), g_pack ? (g_on ? "on" : "off") : "cannot be used");
+    g_pack = good ? std::fopen(pack, "rb") : nullptr;
+    std::fprintf(stderr, "[p3fes-hd] %s: %u pictures, %s\n", index, static_cast<unsigned>(head[2]), g_pack ? (g_on ? "on" : "off") : "cannot be used");
     if (!g_pack)
         return false;
     std::setvbuf(g_pack, nullptr, _IONBF, 0u);
@@ -859,7 +870,11 @@ void noteUse(const TextureData &texture, Use use, const std::string &owner)
     if ((bits & bit) != 0u)
         return;
     bits |= bit;
+#if defined(_WIN32)
+    static const bool folder = _mkdir(kDumpFolder) == 0 || errno == EEXIST;
+#else
     static const bool folder = mkdir(kDumpFolder, 0777) == 0 || errno == EEXIST;
+#endif
     char path[128];
     if (use == Use::Screen && (bits & 8u) == 0u)
     {

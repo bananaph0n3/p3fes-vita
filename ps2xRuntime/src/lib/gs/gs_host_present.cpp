@@ -2,6 +2,7 @@
 #include "runtime/gs/gs_host_present.h"
 #include "../game_overrides/p3fes_native_present.h"
 #include "../game_overrides/p3fes_native_movie.h"
+#include "../game_overrides/p3fes_debug_warp.h"
 #include "runtime/gs/gs_direct_frame.h"
 #include "runtime/gs/gs_host_present_diag.h" // window without extra GPU reads.
 #include "runtime/gs/gs_frontend.h"
@@ -482,6 +483,10 @@ GSHostPresentation::View GSHostPresentation::renderFrame(GS &gs, uint64_t vsyncT
             ps2_perf::Scope wait(ps2_perf::Bucket::HostWait);
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
+#if defined(PLATFORM_VITA)
+        else
+            p3fes_debug_warp::answerPicturePresented();
+#endif
         return current;
     }
     View selected;

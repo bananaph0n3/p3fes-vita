@@ -53,8 +53,11 @@ U friendOf(const uint8_t *ram, U action)
 void texts(uint8_t *ram)
 {
     std::memcpy(ram + kName, kNameText, sizeof(kNameText));
-    std::memcpy(ram + kAllMembers, kAllMembersText, sizeof(kAllMembersText));
-    put(ram, kAllMembersAt, kAllMembers);        // the names' table ends where this text was
+    if (word(ram, kAllMembersAt) == kNames + 4u * (kDirect - 1u)) // the names' table ends where this text is; a translated disc has its own elsewhere
+    {
+        std::memcpy(ram + kAllMembers, kAllMembersText, sizeof(kAllMembersText));
+        put(ram, kAllMembersAt, kAllMembers);
+    }
     put(ram, kNames + 4u * (kDirect - 1u), kName); // number 11
 }
 

@@ -141,6 +141,7 @@ namespace p3fes_test_menu
               {Kind::Send, "Smooth edges off (from the next start on)", "smooth 0"},
               {Kind::Send, "Log the next 10 pictures", "frames 10"},
               {Kind::Send, "Story bot: start or go on (save your game first)", "session 1"},
+              {Kind::Send, "The Answer bot (back up your memory card first)", "session 3"},
               {Kind::Send, "Bot: full moons and other special places (save first)", "session 2"},
               {Kind::Send, "Story bot: stop, back to your own game", "session 0"}}},
         };

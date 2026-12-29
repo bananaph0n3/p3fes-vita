@@ -156,6 +156,7 @@ namespace
     constexpr uint32_t kSectorVerticesOffset = 0x08u;
     constexpr uint32_t kSectorNormalsOffset = 0x0Cu;
     constexpr uint32_t kSectorUv0Offset = 0x10u;
+    constexpr uint32_t kSectorUv1Offset = 0x14u;
     constexpr uint32_t kSectorPrelitOffset = 0x30u;
     constexpr uint32_t kSectorLightTiesOffset = 0x40u;
     constexpr uint32_t kSectorMaterialBaseOffset = 0x80u;
@@ -1352,11 +1353,10 @@ namespace
         if (!readMaterialMatFx(rdram, material, extension, effect) ||
             (effect != kMatFxDual && effect != kMatFxDualUvTransform))
             return false;
-        // Plain dual (effect 4, no UV transform) is only used by the battle arena floor (the lounge, Tartarus, shop,
-        // dialogue, camp and save scenes only have effect 6). The GS picture of that floor has the brightness of the
-        // first pass alone (mean luma of a floor patch: GS 192.7, first pass only 194.5, with this overlay 179.8): the
-        // overlay is drawn at ~12% of its strength there, so it is skipped. P3FES_DUAL_PLAIN=1 draws it again.
-        static const bool plainDual = [] { const char *v = std::getenv("P3FES_DUAL_PLAIN"); return v && *v == '1'; }();
+        // Plain dual (effect 4, no UV transform): the shadows and the light of the windows on the floors and walls of 18 places and of 8 battle floors.
+        // It was left out once, because the floors of the fights came out too dark: those are world sectors, whose second
+        // coordinates were not read. P3FES_DUAL_PLAIN=0 leaves it out again.
+        static const bool plainDual = [] { const char *v = std::getenv("P3FES_DUAL_PLAIN"); return !v || *v != '0'; }();
         if (effect == kMatFxDual && !plainDual)
             return false;
 
@@ -2700,6 +2700,9 @@ namespace
 
         const bool hasNormals = normals != 0u && guestPointer(normals, vertexCount * 4u);
         const bool hasUv = uv0 != 0u && guestPointer(uv0, vertexCount * 8u);
+        uint32_t uv1 = 0u; // the shadows on the floors of the fights
+        const bool hasUv1 = (worldFlags & kGeometryTextured2Flag) != 0u && readGuest(rdram, sector + kSectorUv1Offset, uv1) &&
+                            uv1 != 0u && guestPointer(uv1, vertexCount * 8u);
         const bool hasPrelight = (worldFlags & kGeometryPrelitFlag) != 0u && prelit != 0u &&
                                  guestPointer(prelit, vertexCount * 4u);
         mesh.vertices.resize(vertexCount);
@@ -2721,6 +2724,13 @@ namespace
             {
                 readGuest(rdram, uv0 + i * 8u + 0u, v.texCoord[0]);
                 readGuest(rdram, uv0 + i * 8u + 4u, v.texCoord[1]);
+            }
+            if (hasUv1) // where decodeNativeMesh keeps it too
+            {
+                readGuest(rdram, uv1 + i * 8u + 0u, v.weights[0]);
+                readGuest(rdram, uv1 + i * 8u + 4u, v.weights[1]);
+                v.weights[2] = 1.0f;
+                v.weights[3] = 0.0f;
             }
             if (hasPrelight)
                 std::memcpy(v.color.data(), rdram + prelit + i * 4u, 4u);
@@ -2800,11 +2810,21 @@ namespace
         return enabled;
     }
 
+    // With the raster's generation: the memory of a raster that is gone soon holds another one. The names in use are kept, so that
+    // retireNativeRaster lets the target go with its raster. Until fast85 nothing did: every fight left some targets of 1.5 MB of
+    // video memory behind, and after an hour of play there was none left for the models.
+    std::unordered_map<uint32_t, uint64_t> g_cameraTextures;
+    std::string cameraTextureName(uint32_t raster, uint64_t generation)
+    {
+        char name[40];
+        std::snprintf(name, sizeof(name), "rt.%X.%llX", raster, static_cast<unsigned long long>(generation));
+        return name;
+    }
     std::string cameraTextureName(uint32_t raster)
     {
-        char name[16];
-        std::snprintf(name, sizeof(name), "rt.%X", raster);
-        return name;
+        const uint64_t generation = p3fes_native_rasters::version(raster).generation;
+        g_cameraTextures[raster] = generation;
+        return cameraTextureName(raster, generation);
     }
 
     // False while the open frame holds nothing but camera-texture passes. Such a frame is not
@@ -3836,8 +3856,8 @@ namespace
                             r.word(rdram, extension + kMatFxEffectOffset);
                             uint32_t effect = 0u;
                             readGuest(rdram, extension + kMatFxEffectOffset, effect);
-                            // A plain second texture is not drawn (readMaterialDualPass): the same as no effect
-                            static const bool plainDual = [] { const char *v = std::getenv("P3FES_DUAL_PLAIN"); return v && *v == '1'; }();
+                            // A plain second texture that is not drawn (readMaterialDualPass) is the same as no effect
+                            static const bool plainDual = [] { const char *v = std::getenv("P3FES_DUAL_PLAIN"); return !v || *v != '0'; }();
                             if (effect == kMatFxUvTransform && g_staticRules)
                             {
                                 // what findMatFxSlot and readMaterialUvTransform read
@@ -3860,6 +3880,43 @@ namespace
                                             ref.words[k] = staticLoad(rdram, matrix + StaticUvRef::kAt[k]);
                                         e.uvs.push_back(ref);
                                         e.materials = static_cast<uint32_t>(materialCount);
+                                    }
+                                }
+                            }
+                            else if (effect == kMatFxDual && plainDual && g_staticRules)
+                            {
+                                // what findMatFxSlot and readMaterialDualPass read
+                                r.word(rdram, extension + kMatFxSlotTypeOffset);
+                                r.word(rdram, extension + kMatFxSlotSize + kMatFxSlotTypeOffset);
+                                if (const uint32_t slot = findMatFxSlot(rdram, extension, kMatFxSlotDual); slot && guestPointer(slot, 12u))
+                                {
+                                    r.word(rdram, slot + 0u);
+                                    r.word(rdram, slot + 4u);
+                                    r.word(rdram, slot + 8u);
+                                    uint32_t second = 0u, raster = 0u;
+                                    if (readGuest(rdram, slot, second) && second && guestPointer(second, kTextureFilterAddressOffset + 4u))
+                                    {
+                                        r.add(rdram, second + kTextureFilterAddressOffset, 2u);
+                                        r.word(rdram, second + kTextureRasterOffset);
+                                        if (readGuest(rdram, second + kTextureRasterOffset, raster) && raster)
+                                        {
+                                            if (isCameraTextureRaster(rdram, raster) || !guestPointer(raster, 52u))
+                                            {
+                                                why = "dual-raster";
+                                                return false;
+                                            }
+                                            r.bits(rdram, raster + 32u, 0x07u);
+                                            if (static_cast<size_t>(i) >= state.materialDualPasses.size() || !state.materialDualPasses[static_cast<size_t>(i)].enabled)
+                                            {
+                                                why = "texture-unresolved";
+                                                return false;
+                                            }
+                                            bool known = false;
+                                            for (const StaticRasterRef &ref : e.rasters)
+                                                known |= ref.raster == raster;
+                                            if (!known)
+                                                e.rasters.push_back({raster, p3fes_native_rasters::version(raster)});
+                                        }
                                     }
                                 }
                             }
@@ -5667,6 +5724,16 @@ namespace
     {
         p3fes_hd_textures::rasterGone(raster);
         p3fes_native_texture_access::forgetRaster(raster);
+        if (const auto camera = g_cameraTextures.find(raster); camera != g_cameraTextures.end())
+        {
+            TextureData placeholder; // a target nothing was painted with has no definition yet, and only those can go
+            placeholder.name = cameraTextureName(raster, camera->second);
+            placeholder.width = placeholder.height = 1u;
+            placeholder.rgba.assign(4u, 0u);
+            p3fes_native_present::defineTexture(placeholder, 1u);
+            p3fes_native_present::retireTexture(placeholder.name);
+            g_cameraTextures.erase(camera);
+        }
         const auto found = g_nativeRasterResources.find(raster);
         if (found == g_nativeRasterResources.end() || found->second.version.generation != generation)
             return;
@@ -6140,7 +6207,8 @@ namespace
     void reportFirstUse()
     {
         const FirstUse &f = g_firstUse;
-        if (f.textureUs + f.meshUs + f.checkUs > 4000u && g_ps2Measuring.load(std::memory_order_relaxed))
+        static const bool wanted = [] { const char *v = std::getenv("P3FES_RESOURCE_DIAG"); return v && *v == '1'; }();
+        if (wanted && f.textureUs + f.meshUs + f.checkUs > 4000u && g_ps2Measuring.load(std::memory_order_relaxed))
             std::fprintf(stderr, "[p3fes-first] frame=%u textures n=%u %u KB %.1f ms | made ahead n=%u, check %.1f ms | meshes n=%u (%u ready) vertices=%u triangles=%u %.1f ms\n",
                          g_ps2FrameRelease.load(std::memory_order_relaxed), f.textures, f.textureKb, f.textureUs / 1000.0, f.checked, f.checkUs / 1000.0,
                          f.meshes, f.meshesReady, f.vertices, f.triangles, f.meshUs / 1000.0);
@@ -7224,7 +7292,16 @@ namespace
     {
         if (!ctx)
             return;
+        // bpc_main's target ring layers and HP gauge use the widened camera's
+        // projection (0x243048 -> 0x2D20A0). These are the return PCs of
+        // their triangle calls, before bpc_main draws the regular HUD.
+        const uint32_t caller = reg32(ctx, 31u);
+        const bool battleTarget = caller >= 0x002433E0u && caller <= 0x002438D8u;
+        if (battleTarget)
+            p3fes_native_present::setProjectedScreen(true);
         drawIm2DTriangle(rdram, reg32(ctx, 4u), reg32(ctx, 5u), reg32(ctx, 6u), reg32(ctx, 7u), reg32(ctx, 8u));
+        if (battleTarget)
+            p3fes_native_present::setProjectedScreen(false);
         nativeIm2DResult(ctx);
     }
 
@@ -8292,9 +8369,14 @@ namespace
                             stem.resize(dot);
                         for (char &ch : stem)
                             if (ch >= 'a' && ch <= 'z') ch -= 'a' - 'A';
-                        const std::string path = "ux0:data/p3fes/native_movies/" + stem + ".mp4";
+                        std::string path = "app0:native_movies/" + stem + ".mp4"; // inside the VPK, if it was made with them
+                        if (std::FILE *inside = std::fopen(path.c_str(), "rb"))
+                            std::fclose(inside);
+                        else
+                            path = "ux0:data/p3fes/native_movies/" + stem + ".mp4";
                         std::fprintf(stderr, "[native-movie] request id=%d source=%s task=%08X state=%08X ra=%08X\n", movie, source.c_str(), task, state, reg32(ctx, 31u));
-                        if (!stem.empty() && !g_failedNativeMovies.count(path) && p3fes_native_movie::request(path))
+                        if (!stem.empty() && !g_failedNativeMovies.count(path) &&
+                            p3fes_native_movie::request({stem, path, p3fes_disc_films::subtitlesOf(rdram, static_cast<uint32_t>(movie), stem), 0u}))
                         {
                             g_nativeMovieTask = task;
                             g_nativeMoviePath = path;

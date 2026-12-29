@@ -117,6 +117,7 @@ struct ScreenDraw
     bool lines = false;
     bool halves = false; // two triangles the game drew one after the other: the placement rules count them as two draws
     bool pinnedRight = false; // see setPinnedRight
+    bool projected = false;   // see setProjectedScreen
     uint32_t owner = 0u;      // the task that drew it: hash of its name, 0 none (see setGuestMemory)
 
     ScreenDraw() = default;
@@ -1810,6 +1811,7 @@ void drawWorldLines(std::vector<Vertex> vertices, const Matrix4 &model,
 }
 
 static bool g_pinnedRight = false; // game thread
+static bool g_projectedScreen = false;
 static const uint8_t *g_guestMemory = nullptr;
 static std::mutex g_ownerMutex;
 static std::map<uint32_t, std::string> g_ownerNames; // for the log
@@ -1819,7 +1821,7 @@ void setGuestMemory(const uint8_t *ram)
 }
 static uint32_t g_messageNow = 0u, g_messageNowDraws = 0u;
 static uint32_t g_lettersNow = 0u, g_boxNow = 0u;
-static bool g_dateNow = false, g_saveNow = false, g_choiceNow = false;
+static bool g_dateNow = false, g_saveNow = false, g_choiceNow = false, g_campNow = false;
 static MessageSeen g_messageLast;
 MessageSeen messageSeen()
 {
@@ -1830,10 +1832,13 @@ static void noteMessageDraw(const ScreenDraw &draw)
     const uint32_t owner = draw.owner;
     constexpr uint32_t kMessageTask = p3fes_hud::ownerHash("DrawMsgMng");
     constexpr uint32_t kDateTask = p3fes_hud::ownerHash("H_DayPartsDraw");
+    constexpr uint32_t kAnswerDateTask = p3fes_hud::ownerHash("GojituDayPartsDraw");
+    constexpr uint32_t kCampTask = p3fes_hud::ownerHash("H_CampDraw");
     // the save and load screens draw over the room, which goes on drawing below them
     constexpr uint32_t kSaveWindow = p3fes_hud::ownerHash("mcWNDProcDraw"), kSaveList = p3fes_hud::ownerHash("mcProcDraw");
-    g_dateNow = g_dateNow || owner == kDateTask;
+    g_dateNow = g_dateNow || owner == kDateTask || owner == kAnswerDateTask;
     g_saveNow = g_saveNow || owner == kSaveWindow || owner == kSaveList;
+    g_campNow = g_campNow || owner == kCampTask;
     if (owner != kMessageTask)
         return;
     const uint32_t texture = p3fes_hud::ownerHash(draw.textureName);
@@ -1879,6 +1884,11 @@ void setPinnedRight(bool pinned)
     g_pinnedRight = pinned;
 }
 
+void setProjectedScreen(bool projected)
+{
+    g_projectedScreen = projected;
+}
+
 uint64_t screenDrawMark()
 {
     if (!g_buildingOpen || g_targetOpen || g_building.draws.empty())
@@ -1897,7 +1907,7 @@ bool joinScreenHalf(uint64_t mark, const ScreenVertex (&half)[3])
     if (screenDrawMark() != mark)
         return false;
     ScreenDraw &last = std::get<ScreenDraw>(g_building.draws.back());
-    if (last.pinnedRight != g_pinnedRight || last.owner != currentOwner())
+    if (last.pinnedRight != g_pinnedRight || last.projected != g_projectedScreen || last.owner != currentOwner())
         return false;
     last.vertices.insert(last.vertices.end(), half, half + 3);
     last.halves = true;
@@ -1928,6 +1938,7 @@ void drawScreenTriangles(std::vector<ScreenVertex> vertices, float sourceWidth, 
         g_building.draws.emplace_back(std::in_place_type<ScreenDraw>, std::move(vertices), sourceWidth, sourceHeight,
                                       std::move(textureName), state, false);
         std::get<ScreenDraw>(g_building.draws.back()).pinnedRight = g_pinnedRight;
+        std::get<ScreenDraw>(g_building.draws.back()).projected = g_projectedScreen;
         std::get<ScreenDraw>(g_building.draws.back()).owner = currentOwner();
         noteMessageDraw(std::get<ScreenDraw>(g_building.draws.back()));
     }
@@ -1982,6 +1993,7 @@ void drawScreenLines(std::vector<ScreenVertex> vertices, float sourceWidth, floa
         g_building.draws.emplace_back(std::in_place_type<ScreenDraw>, std::move(vertices), sourceWidth, sourceHeight,
                                       std::move(textureName), state, true);
         std::get<ScreenDraw>(g_building.draws.back()).pinnedRight = g_pinnedRight;
+        std::get<ScreenDraw>(g_building.draws.back()).projected = g_projectedScreen;
         std::get<ScreenDraw>(g_building.draws.back()).owner = currentOwner();
         noteMessageDraw(std::get<ScreenDraw>(g_building.draws.back()));
     }
@@ -1991,8 +2003,8 @@ void endFrame()
 {
     if (!active())
         return;
-    g_messageLast = {g_messageNowDraws != 0u, g_messageNow, g_dateNow && !g_saveNow, g_choiceNow ? g_lettersNow | 1u : 0u};
-    g_dateNow = g_saveNow = g_choiceNow = false;
+    g_messageLast = {g_messageNowDraws != 0u, g_messageNow, g_dateNow && !g_saveNow, g_choiceNow ? g_lettersNow | 1u : 0u, g_saveNow, g_campNow};
+    g_dateNow = g_saveNow = g_choiceNow = g_campNow = false;
     g_messageNow = g_messageNowDraws = g_lettersNow = 0u;
     syncProducer();
     if (!g_buildingOpen)
@@ -2281,7 +2293,7 @@ bool renderHostFrame()
             const auto *screen = inTarget ? nullptr : std::get_if<ScreenDraw>(&draw);
             if (!screen || screen->vertices.empty())
                 continue;
-            if (screen->pinnedRight)
+            if (screen->pinnedRight || screen->projected)
                 continue; // its place is known, and it says nothing about the draws that share its layer
             const p3fes_hud::Owner owner = byOwner ? p3fes_hud::find(screen->owner) : p3fes_hud::Owner{0u, p3fes_hud::Place::Rules, 0u};
             drawGroup[slot] = owner.group;
@@ -2820,6 +2832,11 @@ bool renderHostFrame()
     const auto choosePlacement = [&](const ScreenDraw &screen, size_t slot) {
         using Placement = Renderer::ScreenPlacement;
         ScreenPlace result;
+        if (screen.projected)
+        {
+            result.placement = Placement::Stretch;
+            return result;
+        }
         if (screen.pinnedRight)
         {
             result.placement = Placement::Right;

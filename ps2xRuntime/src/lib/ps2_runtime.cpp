@@ -1,4 +1,5 @@
 #if defined(PLATFORM_VITA)
+#include "game_overrides/ps2_disc_code.h"
 #include "ps2_game_rounding.h"
 #include <map>
 #include <cstdint>
@@ -359,7 +360,8 @@ struct ProgramHeader
 
 namespace
 {
-    ps2x::GuestHeap *g_heapToReport = nullptr;
+    std::unique_ptr<ps2x::GuestHeapParts> g_heap; // over PS2Runtime::m_guestHeap, whose mutex guards it
+    constexpr uint32_t kGuestHeapPools = 4u << 20u;
     constexpr uint32_t kGuestHeapDefaultBase = 0x00100000u;
     constexpr uint32_t kGuestHeapDefaultAlignment = 16u;
     constexpr uint32_t kGuestHeapSafetyPad = 0x1000u;
@@ -1419,6 +1421,10 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
     {
         std::cerr << "[ps2xIOP] failed to compute ELF CRC32 for '" << elfPath << "'" << std::endl;
     }
+    // A translated disc: the same game with other texts and small changes, which are run from the disc's own program.
+    constexpr uint32_t kOriginal = 0x9B2AF129u;
+    if (module.name == "SLUS_216.21" && ps2_disc_code::install(*this, m_memory.getRDRAM(), moduleEnd))
+        elfCrc32 = kOriginal;
     ps2x::iop::GameIdentity identity;
     identity.elfName = module.name;
     identity.entryPoint = m_cpuContext.pc;
@@ -1550,7 +1556,7 @@ extern "C" { int ps2x_vita_game_thread = 0; }
 // console: it dropped the game to one vblank per second.
 std::atomic<uint32_t> g_ps2EeSampleCurrent{0u};
 // False: the sampler, the per-draw timers and their lines rest (ps2SetMeasuring), whatever the environment asks for.
-std::atomic<bool> g_ps2Measuring{true};
+std::atomic<bool> g_ps2Measuring{false}; // on from the start only with PS2X_MEASURE=1 (console settings file)
 extern std::atomic<uint64_t> g_ps2FrameSeq; // EeScheduler.cpp (PS2X_FRAME_HIST=1)
 namespace ps2_ee_sample
 {
@@ -1705,7 +1711,9 @@ bool PS2Runtime::registerFunction(uint32_t address, RecompiledFunction func)
 bool PS2Runtime::hasFunction(uint32_t address) const
 {
     uint32_t slot = 0u;
-    return generatedFunctionTableSlot(address, slot) && g_functionTable.table[slot] != nullptr;
+    if (generatedFunctionTableSlot(address, slot))
+        return g_functionTable.table[slot] != nullptr;
+    return ps2_disc_code::at(address) != nullptr;
 }
 
 const char *describeGuestBranchKind(PS2Runtime::GuestBranchKind kind)
@@ -1741,6 +1749,8 @@ PS2Runtime::RecompiledFunction PS2Runtime::lookupFunction(uint32_t address)
             return fn;
         }
     }
+    else if (const RecompiledFunction added = ps2_disc_code::at(address))
+        return added;
 
     std::cerr << "Error: No exact recompiled function for guest PC 0x" << std::hex << address
               << " tableBase=0x" << g_functionTable.base
@@ -2342,6 +2352,8 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
         uint32_t slot = 0u;
         if (generatedFunctionTableSlot(targetPc, slot))
             targetFn = g_functionTable.table[slot];
+        else
+            targetFn = ps2_disc_code::at(targetPc);
     }
     if (targetFn == nullptr)
     {
@@ -2677,11 +2689,12 @@ void PS2Runtime::resetGuestHeapLocked(uint32_t guestBase, uint32_t guestLimit)
     if (!m_guestHeap)
     {
         m_guestHeap = std::make_unique<ps2x::GuestHeap>();
-        g_heapToReport = m_guestHeap.get();
+        g_heap = std::make_unique<ps2x::GuestHeapParts>(*m_guestHeap);
         const char *large = std::getenv("P3FES_HEAP_LARGE_KB");
         m_guestHeap->setLarge(static_cast<uint32_t>(large ? std::atoi(large) : 64) * 1024u);
     }
-    m_guestHeap->reset(base, limit); // one free block [base, limit), none when limit <= base
+    const char *pools = std::getenv("P3FES_HEAP_POOLS_KB");
+    g_heap->reset(base, limit, pools ? static_cast<uint32_t>(std::atoi(pools)) * 1024u : kGuestHeapPools);
 
     m_guestHeapBase = base;
     m_guestHeapEnd = base;
@@ -2721,11 +2734,14 @@ uint32_t PS2Runtime::allocateGuestBlockLocked(uint32_t size, uint32_t alignment)
     {
         return 0u;
     }
-    const uint32_t addr = m_guestHeap->allocate(size, alignment);
+    const uint32_t addr = g_heap->allocate(size, alignment);
+    static uint32_t told = 0u; // the game asks again and again, or waits for ever
+    if (addr == 0u && size != 0u && told < 20u && ++told)
+        std::fprintf(stderr, "[guest-heap] NO ROOM for %u bytes, largest piece %u KB\n", size, m_guestHeap->largestFreeBlock() >> 10u);
     traceHeap(1u, size, alignment, addr);
     if (addr != 0u)
     {
-        m_guestHeapEnd = std::max(m_guestHeapEnd, m_guestHeap->highWater());
+        m_guestHeapEnd = std::max(m_guestHeapEnd, g_heap->highWater());
     }
     return addr;
 }
@@ -2735,7 +2751,7 @@ void PS2Runtime::freeGuestBlockLocked(uint32_t guestAddr)
     if (m_guestHeap)
     {
         traceHeap(2u, guestAddr & PS2_RAM_MASK, 0u, 0u);
-        m_guestHeap->free(guestAddr & PS2_RAM_MASK); // unknown / already freed addresses are ignored
+        g_heap->free(guestAddr & PS2_RAM_MASK); // unknown / already freed addresses are ignored
     }
 }
 
@@ -2755,13 +2771,13 @@ void PS2Runtime::configureGuestHeap(uint32_t guestBase, uint32_t guestLimit)
 // allocator (0x103DA0) puts size, serial number and a name in front of each block.
 void ps2xReportGuestHeap(const uint8_t *ram, bool list)
 {
-    if (!g_heapToReport)
+    if (!g_heap)
         return;
     struct Group { uint32_t count = 0u, bytes = 0u, oldest = ~0u, newest = 0u; };
     std::map<std::pair<std::string, uint32_t>, Group> groups;
     uint32_t used = 0u, freeBytes = 0u, largest = 0u, blocks = 0u, holes = 0u;
     const auto word = [&](uint32_t a) { uint32_t v; std::memcpy(&v, ram + a, 4u); return v; };
-    g_heapToReport->each([&](uint32_t address, uint32_t size, bool isFree) {
+    g_heap->each([&](uint32_t address, uint32_t size, bool isFree) {
         if (isFree)
         {
             freeBytes += size;
@@ -2787,7 +2803,10 @@ void ps2xReportGuestHeap(const uint8_t *ram, bool list)
         group.oldest = std::min(group.oldest, serial);
         group.newest = std::max(group.newest, serial);
     });
-    std::fprintf(stderr, "[guest-heap] used %u KB in %u blocks, free %u KB in %u pieces, largest %u KB\n", used >> 10u, blocks, freeBytes >> 10u, holes, largest >> 10u);
+    uint32_t poolsFree = 0u;
+    g_heap->pools().each([&](uint32_t, uint32_t size, bool isFree) { poolsFree += isFree ? size : 0u; });
+    std::fprintf(stderr, "[guest-heap] used %u KB in %u blocks, free %u KB in %u pieces, largest %u KB, pools %u of %u KB free\n", used >> 10u, blocks, freeBytes >> 10u, holes, largest >> 10u,
+                 poolsFree >> 10u, (g_heap->pools().limit() - g_heap->pools().base()) >> 10u);
     std::vector<std::pair<std::pair<std::string, uint32_t>, Group>> order(groups.begin(), groups.end());
     std::sort(order.begin(), order.end(), [](const auto &a, const auto &b) { return a.second.bytes > b.second.bytes; });
     for (size_t i = 0u; i < order.size() && i < 80u; ++i)
@@ -2799,7 +2818,7 @@ void ps2xReportGuestHeap(const uint8_t *ram, bool list)
     struct Block { uint32_t address = 0u, size = 0u, serial = 0u; };
     Block before;
     uint32_t hole = 0u, holeSize = 0u;
-    g_heapToReport->each([&](uint32_t address, uint32_t size, bool isFree) {
+    g_heap->each([&](uint32_t address, uint32_t size, bool isFree) {
         if (isFree)
         {
             hole = address;
@@ -2870,13 +2889,13 @@ uint32_t PS2Runtime::guestRealloc(uint32_t guestAddr, uint32_t newSize, uint32_t
     ensureGuestHeapInitializedLocked();
 
     // Shrinks/grows in place when possible (grow only into an adjacent free block), otherwise moves.
-    const ps2x::GuestHeap::ReallocResult res = m_guestHeap->reallocate(guestAddr & PS2_RAM_MASK, newSize, alignment);
+    const ps2x::GuestHeap::ReallocResult res = g_heap->reallocate(guestAddr & PS2_RAM_MASK, newSize, alignment);
     traceHeap(3u, guestAddr & PS2_RAM_MASK, newSize, res.addr);
     if (res.addr == 0u)
     {
         return 0u; // unknown address or no room: the old block stays valid
     }
-    m_guestHeapEnd = std::max(m_guestHeapEnd, m_guestHeap->highWater());
+    m_guestHeapEnd = std::max(m_guestHeapEnd, g_heap->highWater());
     if (res.addr != res.oldAddr)
     {
         uint8_t *rdram = m_memory.getRDRAM();
@@ -2928,7 +2947,7 @@ void PS2Runtime::setPrivateGuestHeap(uint32_t base, uint32_t limit)
     m_privateGuestHeapBase = base;
     m_privateGuestHeapLimit = limit;
     // If the heap already exists and has no blocks in use it moves now; otherwise at the next SetupHeap.
-    const bool inUse = m_guestHeap && m_guestHeap->anyUsed();
+    const bool inUse = m_guestHeap && g_heap->anyUsed();
     if (m_guestHeapConfigured && !inUse)
     {
         resetGuestHeapLocked(base, limit);

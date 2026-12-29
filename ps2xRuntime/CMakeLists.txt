@@ -184,6 +184,7 @@ if(PS2X_IS_VITA AND PS2X_VITA_SDL2_SHIM)
         SceAudioIn_stub
         SceAudioIn_stub
         SceSysmodule_stub
+        ScePromoterUtil_stub_weak
         SceHid_stub
         SceMotion_stub
         SceAppMgr_stub
@@ -224,6 +225,7 @@ elseif(PS2X_IS_VITA)
         SceHid_stub
         SceMotion_stub
         SceSysmodule_stub
+        ScePromoterUtil_stub_weak
         SceIofilemgr_stub
         SceNetCtl_stub
         SceNet_stub
@@ -462,6 +464,9 @@ add_library(ps2_runtime ${PS2X_RUNTIME_LIBRARY_TYPE}
     src/lib/game_overrides/p3fes_renderware.cpp
     src/lib/game_overrides/p3fes_native_present.cpp
     src/lib/game_overrides/p3fes_native_movie.cpp
+    src/lib/game_overrides/p3fes_disc_films.cpp
+    src/lib/game_overrides/ps2_disc_code.cpp
+    src/lib/game_overrides/p3fes_program_sums.inc
     src/lib/game_overrides/p3fes_native_raster_lifecycle.cpp
     src/lib/game_overrides/p3fes_native_texture_access.cpp
     src/lib/game_overrides/p3fes_native_camera.cpp
@@ -983,7 +988,7 @@ if(PS2X_IS_VITA)
         target_link_options(ps2EntryRunner PRIVATE
             "LINKER:--whole-archive,${PS2X_VITA_VITAGL_ARCHIVE},--no-whole-archive")
     endif()
-    target_sources(ps2EntryRunner PRIVATE src/lib/ps2_vita_runtime.cpp)
+    target_sources(ps2EntryRunner PRIVATE src/lib/ps2_vita_runtime.cpp src/lib/ps2_vita_saves.cpp)
     set_source_files_properties(src/lib/ps2_vita_runtime.cpp PROPERTIES
         SKIP_UNITY_BUILD_INCLUSION TRUE
         COMPILE_OPTIONS "-fno-lto"

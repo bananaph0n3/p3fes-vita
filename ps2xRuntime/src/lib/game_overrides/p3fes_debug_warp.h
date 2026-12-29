@@ -62,6 +62,8 @@ class PS2Runtime;
 //                                       compare                           switch the speedups off and on by itself, then profile
 //                                       profile                           log what every function costs, for 1000 frames
 //                                       mark                              a line in the log, to find a moment again
+//                                       session 3                         restart into The Answer with its own bot/Answer.ps2 card
+//                                       session 0                         restart into normal play
 //                                       pace <0|1>                        1: pictures are shown as far apart as their game frames began; 0: as soon as ready
 //                                       measure <0|1>                     0: the sampler, per-draw timers and long-frame lines rest
 //                                       fps <0|1>                         pictures per second in the corner
@@ -75,4 +77,7 @@ namespace p3fes_debug_warp
 {
     // Installs the hooks when at least one of the variables above is set; returns true when it did.
     bool install(PS2Runtime &runtime);
+#if defined(PLATFORM_VITA)
+    void answerPicturePresented();
+#endif
 }

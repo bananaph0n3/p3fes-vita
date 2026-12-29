@@ -780,8 +780,75 @@ static bool largeFromTheTop()
     return heap.largestFreeBlock() > 0x1000000u;
 }
 
+// Hours of play: many blocks come and go while pages of pools, asked for in between, stay long. Returns the largest free piece.
+static uint32_t longPlay(uint32_t pools, bool &ok)
+{
+    constexpr uint32_t base = 0x009B0000u, limit = 0x01F00000u, pages[] = {2672u, 5616u, 8816u, 12352u, 17904u, 18496u, 33392u, 67120u};
+    ps2x::GuestHeap rest;
+    rest.setLarge(0x10000u);
+    ps2x::GuestHeapParts heap(rest);
+    heap.reset(base, limit, pools);
+    std::mt19937 rng(5);
+    std::map<uint32_t, uint32_t> live; // everything, for the overlap check
+    std::vector<uint32_t> stay;
+    const auto take = [&](uint32_t size) {
+        const uint32_t at = heap.allocate(size, 16u);
+        const auto after = live.lower_bound(at);
+        if (at == 0u || at < base || at + size > limit || (after != live.end() && at + size > after->first) ||
+            (after != live.begin() && std::prev(after)->first + std::prev(after)->second > at))
+            ok = false;
+        if (at)
+            live[at] = size;
+        return at;
+    };
+    const auto give = [&](uint32_t at) { ok = ok && live.erase(at) == 1u && heap.free(at); };
+    uint32_t smallest = ~0u;
+    for (unsigned place = 0u; place < 400u && ok; ++place)
+    {
+        std::vector<uint32_t> here;
+        for (uint32_t used = 0u; used < 0x900000u && ok;)
+        {
+            const uint32_t size = rng() % 10u == 0u ? 0x10000u + rng() % 0x100000u : 64u + rng() % 0x8000u;
+            here.push_back(take(size));
+            used += size;
+            if (rng() % 12u == 0u)
+                stay.push_back(take(pages[rng() % 8u]));
+        }
+        for (const uint32_t at : here)
+            give(at);
+        while (stay.size() > 90u) // the objects of an old page are gone at last
+        {
+            const size_t which = rng() % stay.size();
+            give(stay[which]);
+            stay.erase(stay.begin() + static_cast<long>(which));
+        }
+        smallest = std::min(smallest, rest.largestFreeBlock());
+    }
+    for (int i = 0; i < 200 && ok; ++i) // one that must move from part to part
+    {
+        const uint32_t at = take(pages[i % 8]), was = live[at];
+        const auto moved = heap.reallocate(at, 0x500000u, 16u);
+        ok = moved.addr != 0u && moved.oldAddr == at && moved.copyBytes == was;
+        live.erase(at);
+        live[moved.addr] = 0x500000u;
+        give(moved.addr);
+    }
+    for (const auto &[at, size] : live)
+        heap.free(at);
+    ok = ok && !heap.anyUsed() && rest.validate() && heap.pools().validate();
+    return smallest;
+}
+
 int main(int argc, char **argv)
 {
+    bool ok = true;
+    const uint32_t mixed = longPlay(0u, ok), apart = longPlay(4u << 20u, ok);
+    std::printf("pool pages: largest free piece %u KB when mixed, %u KB in an area of their own\n", mixed >> 10u, apart >> 10u);
+    if (!ok || apart < 0x800000u || apart < 2u * mixed)
+    {
+        std::printf("FAILED\n");
+        return 1;
+    }
     std::printf("large blocks from the upper end\n");
     if (!largeFromTheTop())
     {

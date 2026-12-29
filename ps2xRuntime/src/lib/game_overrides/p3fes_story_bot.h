@@ -5,6 +5,7 @@
 #include <utility>
 #include <vector>
 #include <string>
+#include <string_view>
 
 // Plays the story by itself, for tests (live request `bot 1`): presses cross while something talks or runs, wins every fight,
 // and has the calendar go on to the next part of the day when the player is free. It decides from the state of the game, not
@@ -12,6 +13,14 @@
 // (work/sweep/storybot.py) keeps the reports, the pictures and the restarts.
 namespace p3fes_story_bot
 {
+enum class SpotRole : uint8_t { Other, Shadow, Save, Forward, Return, Warp, Ignore };
+enum Button : uint32_t { kCross = 1u, kDown = 2u, kLeft = 4u, kCircle = 8u, kUp = 16u, kRight = 32u, kTriangle = 64u, kSquare = 128u, kStart = 256u };
+
+uint32_t answerTitleButton(unsigned state, unsigned cursor, bool resume);
+SpotRole answerHitRole(int major, int floor, unsigned procedure, unsigned door);
+SpotRole answerScriptRole(std::string_view name);
+bool answerSaveEntry(const uint8_t *page);
+
 struct State
 {
     int sequence = -1, next = -1; // sequence manager: 2 field, 3 story scene, 5 Tartarus, 6 fight, 7 shop, 0 calendar
@@ -30,15 +39,23 @@ struct State
     int saveSpot = -1;            // the one of them where one can save, -1: none
     int spots = 0;                // doors, things and people the player can use here
     int people = 0;               // the last of them are people
+    int stage = -1, floor = -1;
+    bool fixedFloor = false, saveMenu = false, saveReady = false, spotActive = false, film = false;
+    uint32_t progress = 0u;
+    std::vector<SpotRole> roles;
+    std::vector<uint32_t> ids;    // of the units, in the same order: the kind above bit 10 (13: an area of the floor). Places in the list move.
 };
-enum class Action : uint8_t { None, SkipTime, UseSpot, GoTo }; // GoTo: the place goal()
-enum Button : uint32_t { kCross = 1u, kDown = 2u, kLeft = 4u, kCircle = 8u, kUp = 16u, kRight = 32u, kTriangle = 64u, kSquare = 128u, kStart = 256u };
+enum class Action : uint8_t { None, SkipTime, UseSpot, GoTo, OpenSave, Saved, RetrySave };
 
 class Bot
 {
 public:
-    void start(bool on, bool explore = false); // explore: uses its free time to try everything there is, not only the story
+    void start(bool on, bool explore = false, bool answer = false);
     bool running() const { return m_on; }
+    bool paused() const { return m_paused; }
+    bool answer() const { return m_answerMode; }
+    bool saving() const { return m_saving != 0u; }
+    void checkpoint(bool success);
     uint32_t buttons() const { return m_buttons; } // what it holds now
     bool help(const char *keys);     // "down,down,cross": somebody helps; it presses these first and then goes on by itself
     void pause(bool on);             // hands off, but it forgets nothing
@@ -61,6 +78,21 @@ private:
     bool m_paused = false;
     Action explore(const State &s);
     bool m_explore = false;
+    bool m_answerMode = false;
+    bool m_checkpointDue = true, m_saveMenuSeen = false;
+    uint32_t m_lastSave = 0u;
+    unsigned m_saveAttempts = 0u;
+    uint32_t m_saveClosed = 0u; // frames since the save screen closed and he cannot walk yet
+    std::map<uint32_t, unsigned> m_tries; // The Answer, in this place: how often it has used what
+    int m_triesPlace = -1;
+    uint32_t m_tried0 = 0xFFFFFFFFu;      // the last one
+    uint32_t m_leaveFrame = 0u, m_sinceUse = 0u; // of the question of the way out, and since it used something
+    uint32_t m_lastFightSteps = 0u;
+    uint32_t m_fightStill = 0u; // nobody has moved in the fight for so long, whatever is said
+    unsigned m_floorFights = 0u, m_floorThings = 0u;
+    unsigned m_refused = 0u; // questions of the way out answered with "No" on this floor
+    Action answerField(const State &s, bool free);
+    Action answerSave(const State &s);
     std::pair<int, int> m_goal{7, 2};
     std::map<int, int> m_tried; // by month and place: how many of its spots
     uint32_t m_walks = 0u;      // places in this part of the day

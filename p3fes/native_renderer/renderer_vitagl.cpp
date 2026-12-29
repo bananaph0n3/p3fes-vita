@@ -1619,8 +1619,8 @@ public:
             m_textures[key] = texture;
             m_solidTextures.erase(texture);
             m_textureSizes[key] = {static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height)};
-            std::fprintf(stderr, "[p3fes-native] render target %s %dx%d fbo=%u texture=%u%s\n", key.c_str(), width, height,
-                         created.framebuffer, texture, kept ? " (kept)" : "");
+            std::fprintf(stderr, "[p3fes-native] render target %s %dx%d fbo=%u texture=%u%s, %u of them\n", key.c_str(), width, height,
+                         created.framebuffer, texture, kept ? " (kept)" : "", static_cast<unsigned>(m_targets.size()));
         }
         m_target = &target->second;
         glBindFramebuffer(GL_FRAMEBUFFER, m_target->framebuffer);

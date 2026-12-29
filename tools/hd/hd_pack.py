@@ -94,7 +94,7 @@ def decode_tmx(data, off):
 
 
 def extract(disc, target):
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'p3fes/scripts/native_assets'))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'p3fes/scripts/native_assets'))
     import p3fes_unpack as cvm
     target.mkdir(parents=True, exist_ok=True)
     seen, copies = {}, 0

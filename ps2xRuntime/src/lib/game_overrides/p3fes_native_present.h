@@ -88,6 +88,8 @@ void setWidescreen(int mode);
 // Screen draws recorded from now on belong to a HUD element that keeps to the right edge of the screen, whatever else is
 // drawn over or next to it (the party panels in a fight). Game thread only.
 void setPinnedRight(bool pinned);
+// Screen draws already projected by the game camera use its full viewport. Game thread only.
+void setProjectedScreen(bool projected);
 // Every screen draw remembers which part of the game drew it: the task that runs (kwlnTaskUpdate 0x193EC0 keeps it at
 // gp-0x4C68), by its name. `ram` is the guest's memory. Game thread only.
 void setGuestMemory(const uint8_t *ram);
@@ -98,6 +100,8 @@ struct MessageSeen
     uint32_t content = 0u;
     bool date = false;    // the date panel and no save screen over it
     uint32_t choice = 0u; // a box with answers is open: the places of all letters, the same whenever the same question comes back
+    bool save = false;
+    bool camp = false;
 };
 MessageSeen messageSeen();
 void defineMesh(nr::MeshId id, const nr::MeshData &mesh);

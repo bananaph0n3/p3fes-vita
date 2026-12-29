@@ -4,10 +4,18 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
+#include "ps2_vita_install.h"
+#include "ps2_vita_saves.h"
+#include "ps2_vita_takeover.h"
 #include <psp2/kernel/threadmgr.h>
+
+void ps2SetMeasuring(bool on); // ps2_runtime.cpp
 
 // Vita launchers do not supply a shell environment. Read the same runtime
 // switches used on desktop before any of their function-local caches initialize.
@@ -31,6 +39,34 @@ std::string freeBotLog(const char *name)
 }
 char g_stdoutBuffer[64 * 1024];
 char g_stderrBuffer[256 * 1024];
+std::mutex g_logMutex;
+std::string g_answerLog;
+// The bot's log goes on in another file while every thread writes lines. freopen() closed the stream under a line that was being
+// written: a crash at floor 125 of The Answer. So the streams stay as they are, and only where their bytes go changes.
+std::mutex g_logFileMutex;
+SceUID g_logFile = -1;
+_READ_WRITE_RETURN_TYPE writeLog(struct _reent *, void *, const char *data, _READ_WRITE_BUFSIZE_TYPE size)
+{
+    std::lock_guard<std::mutex> lock(g_logFileMutex);
+    if (g_logFile >= 0)
+        sceIoWrite(g_logFile, data, static_cast<SceSize>(size));
+    return size; // a full card must not stop the game
+}
+void switchLog(const char *path)
+{
+    const SceUID file = sceIoOpen(path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0777);
+    if (file < 0)
+        return; // goes on in the old one
+    {
+        std::lock_guard<std::mutex> lock(g_logFileMutex);
+        if (g_logFile >= 0)
+            sceIoClose(g_logFile);
+        g_logFile = file;
+    }
+    stdout->_write = writeLog;
+    stderr->_write = writeLog;
+}
+// Only at the start, before there are other threads
 void openLog(const char *path)
 {
     std::freopen(path, "a", stdout);
@@ -40,18 +76,59 @@ void openLog(const char *path)
 }
 }
 
+void ps2xVitaPruneBotFiles(const std::string &folder, const char *suffix, size_t keep)
+{
+    const SceUID dir = sceIoDopen(folder.c_str());
+    if (dir < 0)
+        return;
+    std::vector<std::string> files;
+    for (SceIoDirent entry{}; sceIoDread(dir, &entry) > 0; entry = {})
+    {
+        const std::string name = entry.d_name;
+        if (name.rfind("answer-", 0u) == 0u && name.size() > std::strlen(suffix) &&
+            name.compare(name.size() - std::strlen(suffix), std::strlen(suffix), suffix) == 0)
+            files.push_back(name);
+    }
+    sceIoDclose(dir);
+    std::sort(files.begin(), files.end());
+    for (size_t i = 0u; i + keep < files.size(); ++i)
+        sceIoRemove((folder + "/" + files[i]).c_str());
+}
+
+std::string ps2xVitaAnswerLog(bool rotate)
+{
+    if (rotate)
+    {
+        std::lock_guard<std::mutex> lock(g_logMutex);
+        const std::string folder = "ux0:data/p3fes/bot/log";
+        sceIoMkdir("ux0:data/p3fes/bot", 0777);
+        sceIoMkdir(folder.c_str(), 0777);
+        char prefix[32];
+        std::snprintf(prefix, sizeof(prefix), "answer-%012llu", static_cast<unsigned long long>(std::time(nullptr)));
+        const bool alreadyOpen = !g_answerLog.empty();
+        g_answerLog = freeBotLog(prefix);
+        if (alreadyOpen)
+            switchLog(g_answerLog.c_str());
+        else if (FILE *file = std::fopen(g_answerLog.c_str(), "a"))
+            std::fclose(file);
+        ps2xVitaPruneBotFiles(folder, ".log", 40u);
+    }
+    return g_answerLog.substr(g_answerLog.find_last_of('/') + 1u);
+}
+
 // The story bot's log goes on in a file of its own for every day, so that finished days can be fetched while it plays.
 void ps2xVitaBotLog(int day)
 {
+    std::lock_guard<std::mutex> lock(g_logMutex);
     char name[16];
     std::snprintf(name, sizeof(name), "day%03d", day);
-    std::fflush(stdout);
-    std::fflush(stderr);
-    openLog(freeBotLog(name).c_str());
+    switchLog(freeBotLog(name).c_str());
 }
 
-void ps2xVitaConfigure()
+static void configure()
 {
+    ps2x_vita_takeover::run(); // the first start after version 1.0.0
+    ps2x_vita_install::run(); // the first start: the game's files from the disc image
     if (FILE *config = std::fopen("ux0:data/p3fes/runtime.cfg", "r"))
     {
         char line[2048];
@@ -85,37 +162,55 @@ void ps2xVitaConfigure()
                 setenv(key, value, 1);
         }
         std::fclose(config);
+        // Measuring costs time in every frame: it is off, whatever lines are left from an earlier test, unless PS2X_MEASURE=1 asks for it.
+        if (const char *measure = std::getenv("PS2X_MEASURE"); measure && *measure == '1')
+            ps2SetMeasuring(true);
+        else
+            for (const char *name : {"PS2X_EE_SAMPLE", "PS2X_EE_SAMPLE_FRAMES", "PS2X_FRAME_HIST", "PS2X_FRAME_LIST", "PS2X_PERF_DIAG", "PS2X_PERF_FRAME_PC",
+                                     "PS2X_IOP_THREAD_DIAG", "PS2X_DISPATCH_AB", "PS2X_EE_CYCLE_STATS", "P3FES_RESOURCE_DIAG", "P3FES_PRESENT_STATS",
+                                     "P3FES_GPU_TIME", "P3FES_FN_PROF", "P3FES_RW_HOOK_DIAG"})
+                unsetenv(name);
     }
     // One start only: the story bot plays (test menu, or whoever put the file there), with its own memory card and logs.
     // Whatever goes wrong, the next start from the home screen is the user's own game again.
-    const bool stops = [] { // "2": the list of saves
+    const int session = [] { // "2": the list of saves, "3": The Answer
         FILE *file = std::fopen("ux0:data/p3fes/bot/start.txt", "r");
         const int first = file ? std::fgetc(file) : EOF;
         if (file)
             std::fclose(file);
-        return first == '2';
+        return first == '2' ? 2 : first == '3' ? 3 : 1;
     }();
     if (std::remove("ux0:data/p3fes/bot/start.txt") == 0)
     {
-        if (stops)
+        if (session == 2)
             setenv("P3FES_BOT_STOPS", "1", 1);
         setenv("P3FES_BOT_SESSION", "1", 1);
-        setenv("PS2X_MEMCARD1", stops ? "ux0:data/p3fes/bot/Stop.ps2" : "ux0:data/p3fes/bot/Mcd001.ps2", 1);
         setenv("P3FES_WARP_LIVE", "1", 1);
         setenv("P3FES_WARP_LOG", "1", 1);
-        setenv("PS2X_LOG_FILE", freeBotLog("start").c_str(), 1);
-        // From the title to the saved game, in tenths of a second since the first look at the buttons: START ends the opening,
-        // cross chooses. For 90 s, the console loads slower than the emulator.
-        std::string presses;
-        const auto press = [&](int tenths, const char *button) {
-            presses += (presses.empty() ? "" : ",") + std::to_string(tenths / 10) + "." + std::to_string(tenths % 10) + ":" + button + ":0.2";
-        };
-        for (int at = 40; at < 940; at += 25)
+        setenv("PS2X_MEMCARD1", session == 3 ? "ux0:data/p3fes/bot/Answer.ps2" :
+                                  session == 2 ? "ux0:data/p3fes/bot/Stop.ps2" : "ux0:data/p3fes/bot/Mcd001.ps2", 1);
+        if (session == 3)
         {
-            press(at, "START");
-            press(at + 12, "CROSS");
+            setenv("P3FES_ANSWER_BOT", "1", 1);
+            unsetenv("PS2X_PAD_SCRIPT");
+            ps2xVitaAnswerLog(true);
+            setenv("PS2X_LOG_FILE", g_answerLog.c_str(), 1);
         }
-        setenv("PS2X_PAD_SCRIPT", presses.c_str(), 1);
+        else
+        {
+            setenv("PS2X_LOG_FILE", freeBotLog("start").c_str(), 1);
+            // From the title to the saved game, in tenths of a second since the first pad poll.
+            std::string presses;
+            const auto press = [&](int tenths, const char *button) {
+                presses += (presses.empty() ? "" : ",") + std::to_string(tenths / 10) + "." + std::to_string(tenths % 10) + ":" + button + ":0.2";
+            };
+            for (int at = 40; at < 940; at += 25)
+            {
+                press(at, "START");
+                press(at + 12, "CROSS");
+            }
+            setenv("PS2X_PAD_SCRIPT", presses.c_str(), 1);
+        }
     }
     if (const char *path = std::getenv("PS2X_LOG_FILE"); path && *path)
     {
@@ -143,12 +238,20 @@ void ps2xVitaConfigure()
                 for (;;)
                 {
                     sceKernelDelayThread(1000 * 1000);
+                    std::lock_guard<std::mutex> lock(g_logMutex);
                     std::fflush(stdout);
                     std::fflush(stderr);
                 }
             }).detach();
         }
     }
+}
+
+void ps2xVitaConfigure()
+{
+    configure();
+    if (!std::getenv("PS2X_MEMCARD1")) // the player's own card, not the bot's or one from runtime.cfg
+        ps2x_vita_saves::start();
 }
 
 // Heap sizes must live in a native object as well(bc of LTO).

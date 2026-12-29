@@ -37,7 +37,16 @@ def probe(ffmpeg, path):
     return width, height, '30000/1001' if not rate or rate[1] == '29.97' else rate[1]
 
 
-def convert(args, sfd, target, work):
+def count(ffmpeg, path):
+    """About how many pictures it has."""
+    text = subprocess.run([ffmpeg, '-hide_banner', '-i', str(path)], capture_output=True, text=True, errors='replace').stderr
+    long = re.search(r'Duration: (\d+):(\d+):([\d.]+)', text)
+    if long:
+        return int((int(long[1]) * 3600 + int(long[2]) * 60 + float(long[3])) * 30000 / 1001)
+    return 0
+
+
+def convert(args, sfd, target, work, report=lambda done: print(f'  {done} pictures', flush=True), *, video_only=False):
     width, height, rate = probe(args.ffmpeg, sfd)
     # The Vita fits a movie by its size in square pixels: wide ones fill the screen, 4:3 ones keep their shape.
     shape = '960:544' if height < 400 else '776:544'
@@ -46,12 +55,14 @@ def convert(args, sfd, target, work):
     large.mkdir()
     reader = subprocess.Popen([args.ffmpeg, '-hide_banner', '-loglevel', 'error', '-i', str(sfd), '-map', '0:v:0', '-r', rate,
                                '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'], stdout=subprocess.PIPE)
+    sound_input = [] if video_only else ['-i', str(sfd), '-map', '1:a:0']
+    sound_codec = ['-an'] if video_only else ['-c:a', 'aac', '-ar', '48000', '-ac', '2', '-b:a', '128k']
     writer = subprocess.Popen(
-        [args.ffmpeg, '-hide_banner', '-loglevel', 'error', '-y', '-f', 'image2pipe', '-c:v', 'png', '-framerate', rate, '-i', '-', '-i', str(sfd),
-         '-map', '0:v:0', '-map', '1:a:0',
+        [args.ffmpeg, '-hide_banner', '-loglevel', 'error', '-y', '-f', 'image2pipe', '-c:v', 'png', '-framerate', rate, '-i', '-', *sound_input,
+         '-map', '0:v:0',
          '-vf', f'scale={shape}:flags=lanczos+accurate_rnd:in_range=pc:out_range=tv:out_color_matrix=bt601,format=yuv420p,setsar=1',
          '-c:v', 'libx264', '-profile:v', 'baseline', '-level:v', '3.1', '-preset', 'fast', '-crf', '18', '-maxrate', '4M', '-bufsize', '4M',
-         '-color_range', 'tv', '-c:a', 'aac', '-ar', '48000', '-ac', '2', '-b:a', '128k', '-movflags', '+faststart', '-f', 'mp4', str(target)],
+         '-color_range', 'tv', *sound_codec, '-movflags', '+faststart', '-f', 'mp4', str(target)],
         stdin=subprocess.PIPE)
     done, size = 0, width * height * 3
     while True:
@@ -76,7 +87,7 @@ def convert(args, sfd, target, work):
             (large / name).unlink()
             (small / name).unlink()
         done += len(names)
-        print(f'  {done} pictures', flush=True)
+        report(done)
     writer.stdin.close()
     if reader.wait() or writer.wait():
         raise RuntimeError('ffmpeg reported an error, see above')

@@ -3,6 +3,7 @@
 #include "p3fes_debug_skills.h"
 #include "p3fes_native_frame_cuts.h"
 #include "p3fes_native_model_matrices.h"
+#include "p3fes_native_movie.h"
 #include "p3fes_native_frames.h"
 #include "p3fes_native_packets.h"
 #include "p3fes_native_present.h"
@@ -19,6 +20,7 @@
 #include "p3fes_native_panels.h"
 #include "p3fes_self_compare.h"
 #include "p3fes_story_bot.h"
+#include "p3fes_answer_metrics.h"
 #include "p3fes_call_trace.h"
 #include "p3fes_test_menu.h"
 
@@ -29,12 +31,16 @@
 #if defined(__vita__)
 #include "ps2_game_rounding.h"
 #include <psp2/appmgr.h>
+#include <psp2/display.h>
+#include <psp2/io/stat.h>
+#include <psp2/kernel/sysmem.h>
 #include <psp2/kernel/threadmgr.h>
 #endif
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -43,6 +49,7 @@
 #include <iterator>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -66,6 +73,8 @@ void ps2SetTurbo(int times); // EeScheduler.cpp
 #if defined(PLATFORM_VITA)
 extern "C" void ps2x_vita_pace_ab(int on); // raylib_vita.cpp
 void ps2xVitaBotLog(int day);              // ps2_vita_runtime.cpp
+std::string ps2xVitaAnswerLog(bool rotate);
+void ps2xVitaPruneBotFiles(const std::string &folder, const char *suffix, size_t keep);
 #endif
 
 namespace p3fes_renderware_live
@@ -112,6 +121,7 @@ namespace p3fes_debug_warp
         constexpr uint32_t kDatSetPartyId = 0x0016E990u;   // (slot, pc id): the active party, u16 each at kPartyIds
         constexpr uint32_t kPartyIds = 0x0083A6E0u;        // btlScrCmd_CALL_BATTLE takes slots 0 to 2, 0 = nobody
         constexpr uint32_t kFlagBits = 0x0083A21Cu;        // datGetFlag 0x16F190: bit n of a u32 array here
+        constexpr uint32_t kAnswerStage = 0x0083A6F8u;     // datCalendar's AEGIS_SEQ index (0x17D810 / 0x17D820)
 
         constexpr uint32_t kSeqField = 2u;    // K_Seq 0x1B77B0 / 0x1B7850 / 0x1B78A0
         constexpr uint32_t kSeqDungeon = 5u;  // K_Seq_CallDungeon / ExitDungeon / CheckDungeon
@@ -123,6 +133,7 @@ namespace p3fes_debug_warp
         GuestFunction g_fieldCreateOriginal = nullptr;
         GuestFunction g_addHpOriginal = nullptr;
         GuestFunction g_readyOriginal = nullptr;
+        GuestFunction g_encounterOriginal = nullptr;
         p3fes_debug_skills::State g_skills;
 
         struct Config
@@ -407,9 +418,50 @@ namespace p3fes_debug_warp
             static const bool on = [] { const char *v = std::getenv("P3FES_BOT_SESSION"); return v && *v == '1'; }();
             return on;
         }
+        bool answerSession()
+        {
+            static const bool on = botSession() && [] {
+                const char *v = std::getenv("P3FES_ANSWER_BOT");
+                return v && *v == '1';
+            }();
+            return on;
+        }
+        bool answerScenario(const uint8_t *rdram, uint32_t gp)
+        {
+            return r32(rdram, gp - 0x4D4Cu) == 1u; // datGetScenarioMode
+        }
+        bool answerCheckpointOnCard()
+        {
+            // PS2 MC directory entries occupy one 512-byte page plus 16 ECC bytes.
+            // The dedicated card always uses slot 1. Check the save file, not just the format or directory writes.
+            FILE *card = std::fopen((std::string(kBotFolder) + "Answer.ps2").c_str(), "rb");
+            if (!card)
+                return false;
+            bool found = false;
+            uint8_t pages[528u * 32u];
+            for (size_t count; !found && (count = std::fread(pages, 528u, 32u, card)) != 0u;)
+                for (size_t i = 0u; i < count; ++i)
+                    if (p3fes_story_bot::answerSaveEntry(pages + i * 528u))
+                    {
+                        found = true;
+                        break;
+                    }
+            std::fclose(card);
+            return found;
+        }
         std::atomic<uint32_t> g_menuFrames{0u};
         std::atomic<int> g_botDay{-1}, g_botTime{-1};
         std::atomic<bool> g_botStuck{false};
+        std::atomic<bool> g_answerStopped{false}, g_answerRestarting{false};
+        using p3fes_story_bot::AnswerHelp;
+        std::atomic<AnswerHelp> g_answerHelp{AnswerHelp::None};
+        std::atomic<bool> g_answerPaused{false};
+        std::atomic<int> g_answerRetryKey{-1};
+        bool g_answerResume = false, g_answerDirectSave = false;
+        int g_answerEncounter = -1, g_answerSceneMajor = -1, g_answerSceneMinor = -1;
+#if defined(PLATFORM_VITA)
+        std::atomic<uint32_t> g_answerPictures{0u};
+#endif
         bool copyFile(const std::string &from, const std::string &to)
         {
             FILE *in = std::fopen(from.c_str(), "rb");
@@ -462,16 +514,22 @@ namespace p3fes_debug_warp
             static const bool on = [] { const char *v = std::getenv("P3FES_BOT_STOPS"); return v && *v == '1'; }();
             return on;
         }
-        bool startAgain(int bot) // ends this game. Only comes back when that is not possible. 0: no bot, 1: the story, 2: the list
+        bool startAgain(int bot) // 0: no bot, 1: Journey, 2: stops, 3: Answer
         {
             const bool withBot = bot != 0;
             const std::string folder = kBotFolder, card = folder + (bot == 2 ? "Stop.ps2" : "Mcd001.ps2");
             if (withBot)
             {
-                if (FILE *file = std::fopen(card.c_str(), "rb"))
-                    std::fclose(file);
-                else if (!copyFile(folder + "first.ps2", card))
-                    return false;
+#if defined(PLATFORM_VITA)
+                sceIoMkdir(folder.substr(0u, folder.size() - 1u).c_str(), 0777);
+#endif
+                if (bot != 3)
+                {
+                    if (FILE *file = std::fopen(card.c_str(), "rb"))
+                        std::fclose(file);
+                    else if (!copyFile(folder + "first.ps2", card))
+                        return false;
+                }
                 FILE *file = std::fopen((folder + "start.txt").c_str(), "w");
                 if (!file)
                     return false;
@@ -483,7 +541,11 @@ namespace p3fes_debug_warp
             std::fflush(stdout);
             std::fflush(stderr);
 #if defined(PLATFORM_VITA)
-            return sceAppMgrLoadExec("app0:eboot.bin", nullptr, nullptr) >= 0;
+            if (sceAppMgrLoadExec("app0:eboot.bin", nullptr, nullptr) >= 0)
+                return true;
+            if (withBot)
+                std::remove((folder + "start.txt").c_str());
+            return false;
 #else
             return false;
 #endif
@@ -513,7 +575,12 @@ namespace p3fes_debug_warp
         // At most three times from the same day: after that it waits for somebody, or goes on to the next save of the list.
         bool botStartAgain(int day, const char *why)
         {
-            const std::string path = std::string(kBotFolder) + "tries.txt";
+            const bool answer = answerSession();
+            if (answer && g_answerRestarting.exchange(true))
+                return false;
+            if (answer)
+                day = g_answerRetryKey.load(std::memory_order_relaxed);
+            const std::string path = std::string(kBotFolder) + (answer ? "answer-tries.txt" : "tries.txt");
             int before = -1, tries = 0;
             if (FILE *file = std::fopen(path.c_str(), "r"))
             {
@@ -522,15 +589,22 @@ namespace p3fes_debug_warp
                 std::fclose(file);
             }
             tries = before == day ? tries + 1 : 1;
-            std::fprintf(stderr, "[bot] %s on day %d, try %d\n", why, day, tries);
+            std::fprintf(stderr, "[bot] %s at %s %d, try %d\n", why, answer ? "checkpoint" : "day", day, tries);
             if (tries > 3)
+            {
+                if (answer)
+                    std::fprintf(stderr, "[bot] HELP The Answer restart limit reached\n");
                 return botAtStops() && beginStop(botStop() + 1);
+            }
             if (FILE *file = std::fopen(path.c_str(), "w"))
             {
                 std::fprintf(file, "%d %d\n", day, tries);
                 std::fclose(file);
             }
-            return startAgain(botAtStops() ? 2 : 1);
+            const bool started = startAgain(answer ? 3 : botAtStops() ? 2 : 1);
+            if (answer && !started)
+                std::fprintf(stderr, "[bot] HELP The Answer restart failed\n");
+            return started;
         }
         int g_stopUntil = 0;                      // the save of the list is done on this day
         int g_placeMajor = -1, g_placeMinor = -1; // the last field, or the last story scene
@@ -538,6 +612,7 @@ namespace p3fes_debug_warp
         bool g_sceneRuns = false; // a story scene the user chose: the game has no place to go to after it
         bool g_skin = true; // live request `skin`
         bool g_new = true;   // live request `new`
+        bool g_testFilm = false; // live request `film` is playing one
         p3fes_self_compare::Compare g_compare; // live request `compare`
         int g_profileFrames = 0;               // after it: every function on its own, for this many frames
 
@@ -756,7 +831,8 @@ namespace p3fes_debug_warp
         {
             if (g_useSpot < 0)
                 return;
-            const std::vector<Spot> spots = field && p3fes_native_present::messageSeen().date ? spotsOf(rdram, gp) : std::vector<Spot>{};
+            const auto message = p3fes_native_present::messageSeen();
+            const std::vector<Spot> spots = field && (message.date || (g_bot.answer() && !message.save)) ? spotsOf(rdram, gp) : std::vector<Spot>{};
             const bool person = static_cast<size_t>(g_useSpot) < spots.size() && spots[static_cast<size_t>(g_useSpot)].person;
             if (static_cast<size_t>(g_useSpot) >= spots.size() || ++g_useFrames > (person ? 16 : 64) || (!(g_useLeave && g_useFrames <= 8) && (p3fes_native_present::messageSeen().open || fieldEventState(rdram, gp) != 1u)))
             {
@@ -789,6 +865,23 @@ namespace p3fes_debug_warp
                 std::vector<uint32_t> list;
                 const bool numbers = parseList(value, list) && !list.empty();
                 const std::string kind = name;
+                if (answerSession() || g_bot.answer())
+                {
+                    if (kind == "skiptime")
+                    {
+                        std::fprintf(stderr, "[answer] calendar request ignored\n");
+                        continue;
+                    }
+                    if (kind == "field" || kind == "scene" || kind == "tartarus" || kind == "battle" || kind == "leave")
+                    {
+                        if (!g_bot.stuck())
+                        {
+                            std::fprintf(stderr, "[answer] recovery warp ignored while the bot is progressing\n");
+                            continue;
+                        }
+                        std::fprintf(stderr, "[answer] recovery warp %s %s\n", name, value);
+                    }
+                }
                 bool known = true;
                 if (kind == "field" && numbers && list.size() >= 2u && list.size() <= 5u)
                 {
@@ -989,6 +1082,19 @@ namespace p3fes_debug_warp
                     if (file)
                         std::fclose(file);
                 }
+                else if (kind == "film" && numbers && list.size() == 1u && list[0] < 64u) // plays a film by its number; the game goes on behind it
+                {
+                    std::string name;
+                    for (uint32_t at = r32(rdram, 0x5D4B74u + list[0] * 40u); at != 0u && rdram[at & PS2_RAM_MASK] != 0u && name.size() < 64u; ++at)
+                        name.push_back(static_cast<char>(std::toupper(rdram[at & PS2_RAM_MASK])));
+                    if (const size_t slash = name.find_last_of("/\\"); slash != std::string::npos)
+                        name.erase(0u, slash + 1u);
+                    name.resize(std::min(name.size(), name.find('.')));
+                    known = !name.empty() && p3fes_native_movie::request({name, "", p3fes_disc_films::subtitlesOf(rdram, list[0], name), 0u});
+                    std::fprintf(stderr, "[p3fes-warp] film %u is %s\n", list[0], name.c_str());
+                    if (known)
+                        p3fes_native_present::setHostPresentationPaused(true), g_testFilm = true;
+                }
                 else if (kind == "direct" && numbers && list.size() == 1u) // the player chooses for his friends (p3fes_party_control.cpp)
                     p3fes_party_control::setEnabled(list[0] != 0u);
                 else if (kind == "heap") // who holds the memory of the game
@@ -1003,10 +1109,20 @@ namespace p3fes_debug_warp
                 else if (kind == "keys") // keys down,down,cross: helps the bot, which then goes on by itself
                     known = g_bot.help(value);
                 else if (kind == "bot" && numbers && list.size() == 1u && (list[0] == 2u || list[0] == 3u)) // 2: waits, 3: goes on where it was
+                {
                     g_bot.pause(list[0] == 2u);
+                    if (answerSession())
+                        g_answerPaused.store(list[0] == 2u);
+                }
                 else if (kind == "bot" && numbers && list.size() == 1u && (list[0] <= 1u || list[0] == 4u)) // plays the story by itself, 4: and tries everything
                 {
-                    g_bot.start(list[0] != 0u, list[0] == 4u);
+                    g_bot.start(list[0] != 0u, list[0] == 4u, answerSession() || answerScenario(rdram, getRegU32(ctx, 28)));
+                    if (answerSession())
+                    {
+                        g_answerStopped.store(list[0] == 0u);
+                        g_answerPaused.store(false);
+                        g_answerHelp.store(AnswerHelp::None);
+                    }
                     ps2PadBot(0u);
                     g_cfg.party = g_cfg.hpSet = g_cfg.spSet = list[0] != 0u;
                     g_cfg.hp = g_cfg.sp = 999u;
@@ -1014,7 +1130,13 @@ namespace p3fes_debug_warp
                 else if (kind == "transfer" && numbers && list.size() == 1u && list[0] <= 1u) // a file or picture is being fetched: slow frames until 0 are not the game's
                     std::fprintf(stderr, "[transfer] %s\n", list[0] != 0u ? "begins" : "ends");
                 else if (kind == "session" && numbers && list.size() == 1u && list[0] <= 1u) // the story bot with its own card, 0: back to the user's game
+                {
+                    if (answerSession() && list[0] == 0u)
+                        std::fprintf(stderr, "[answer] stopped by request\n");
                     known = startAgain(static_cast<int>(list[0]));
+                }
+                else if (kind == "session" && numbers && list.size() == 1u && list[0] == 3u)
+                    known = startAgain(3);
                 else if (kind == "session" && numbers && list.size() <= 2u && list[0] == 2u) // the list of saves; 2,5: from the fifth
                     known = list.size() == 2u ? beginStop(static_cast<int>(list[1]) - 1) : botStop() >= 0 ? startAgain(2) : beginStop(0);
                 else if (kind == "spots") // what the player can use here
@@ -1118,6 +1240,237 @@ namespace p3fes_debug_warp
         std::mutex g_liveMutex;
         std::string g_liveText;          // guarded by g_liveMutex
         std::atomic<int> g_liveState{0}; // 0 the thread looks, 1 text for the game thread, 2 taken: the file can go
+
+#if defined(PLATFORM_VITA)
+        struct AnswerPlace
+        {
+            const char *kind = "title";
+            int major = -1, minor = -1, stage = -1, floor = -1, encounter = -1;
+            bool scene = false;
+            bool operator==(const AnswerPlace &) const = default;
+        };
+        std::mutex g_answerPlaceMutex;
+        AnswerPlace g_answerPlace;
+        bool g_answerPictureRequested = false;
+
+        int answerFreeMemory()
+        {
+            SceKernelFreeMemorySizeInfo info{};
+            info.size = sizeof(info);
+            return sceKernelGetFreeMemorySize(&info) >= 0 ? info.size_user / 1024 : -1;
+        }
+
+        bool answerScreenshot(const std::string &name)
+        {
+            SceDisplayFrameBuf buf{};
+            buf.size = sizeof(buf);
+            if (sceDisplayGetFrameBuf(&buf, SCE_DISPLAY_SETBUF_IMMEDIATE) < 0 || !buf.base ||
+                buf.pixelformat != SCE_DISPLAY_PIXELFORMAT_A8B8G8R8 || buf.width < 2u || buf.width > 960u ||
+                buf.height < 2u || buf.height > 544u || buf.pitch < buf.width)
+                return false;
+            const unsigned w = buf.width / 2u, h = buf.height / 2u;
+            std::vector<uint8_t> rgb(w * h * 3u);
+            const auto *pixels = static_cast<const uint8_t *>(buf.base);
+            for (unsigned y = 0; y < h; ++y)
+                for (unsigned x = 0; x < w; ++x)
+                    std::memcpy(rgb.data() + (y * w + x) * 3u, pixels + (y * buf.pitch + x) * 8u, 3u);
+            if (std::none_of(rgb.begin(), rgb.end(), [](uint8_t value) { return value != 0u; }))
+                return false;
+            const std::string dir = std::string(kBotFolder) + "pictures";
+            sceIoMkdir(dir.c_str(), 0777);
+            const std::string path = dir + "/" + name + ".ppm", part = dir + "/answer-picture.tmp";
+            FILE *file = std::fopen(part.c_str(), "wb");
+            if (!file)
+                return false;
+            const bool header = std::fprintf(file, "P6\n%u %u\n255\n", w, h) > 0;
+            const bool pixelsWritten = header && std::fwrite(rgb.data(), 1, rgb.size(), file) == rgb.size();
+            if (std::fclose(file) != 0 || !pixelsWritten || std::rename(part.c_str(), path.c_str()) != 0)
+            {
+                std::remove(part.c_str());
+                return false;
+            }
+            ps2xVitaPruneBotFiles(dir, ".ppm", 120u);
+            return true;
+        }
+
+        void answerWatchTick(uint32_t gameFrame)
+        {
+            using namespace std::chrono;
+            const uint64_t ms = static_cast<uint64_t>(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+            static uint64_t lastBeat = ms, lastShot = ms, logStart = ms, entered = ms, lastSizeCheck = ms;
+            static unsigned beat = 0u, shot = 0u;
+            static std::string log = ps2xVitaAnswerLog(false), run = log.substr(0u, log.size() - 4u), picture;
+            static AnswerPlace place{"boot"};
+            static p3fes_story_bot::FrameStats stats;
+            static p3fes_story_bot::AnswerScenePicture scenePicture;
+            static bool pictureDue = false;
+            const uint32_t frames = g_answerPictures.load(std::memory_order_relaxed);
+            AnswerPlace next;
+            bool force;
+            {
+                std::lock_guard<std::mutex> lock(g_answerPlaceMutex);
+                next = g_answerPlace;
+                force = std::exchange(g_answerPictureRequested, false);
+            }
+            if (p3fes_native_movie::status() == p3fes_native_movie::Status::Playing)
+                next.kind = "film";
+            const auto report = [&](const char *event) {
+                std::fprintf(stderr, "[answer] %s %s %d,%d stage=%d floor=%d encounter=%d mean=%.2f worst=%.2f missed30=%u free_user_kib=%d\n",
+                             event, place.kind, place.major, place.minor, place.stage, place.floor, place.encounter,
+                             stats.mean(ms, frames), stats.worst(ms, frames), stats.missed(ms, frames), answerFreeMemory());
+            };
+            const bool changed = !(next == place);
+            bool rotate = ms - logStart >= 5u * 60u * 1000u;
+            if (ms - lastSizeCheck >= 10000u)
+            {
+                lastSizeCheck = ms;
+                SceIoStat file{};
+                if (sceIoGetstat((std::string(kBotFolder) + "log/" + log).c_str(), &file) >= 0 && file.st_size >= 2 * 1024 * 1024)
+                    rotate = true;
+            }
+            if (std::strcmp(place.kind, "boot") != 0 && stats.sample(ms, frames))
+                report("[slow]");
+            if (changed)
+            {
+                if (std::strcmp(place.kind, "boot") != 0)
+                    report("end");
+                if (pictureDue)
+                    std::fprintf(stderr, "[answer] picture request coalesced after %s %d,%d\n", place.kind, place.major, place.minor);
+                if ((next.stage >= 0 && next.stage != place.stage) || rotate)
+                {
+                    log = ps2xVitaAnswerLog(true);
+                    logStart = ms;
+                }
+                place = next;
+                entered = ms;
+                stats.reset(ms, frames);
+                report("entry");
+                std::fprintf(stderr, "[answer] picture requested %s %d,%d\n", place.kind, place.major, place.minor);
+                pictureDue = true;
+            }
+            else if (rotate)
+            {
+                log = ps2xVitaAnswerLog(true);
+                logStart = ms;
+                report("continues");
+            }
+            pictureDue = pictureDue || force || ms - lastShot >= 5u * 60u * 1000u;
+            const bool capture = scenePicture.due(ms, next.scene, next.major, next.minor) || (pictureDue && ms - entered >= 200u);
+            if (capture)
+            {
+                lastShot = ms;
+                pictureDue = false;
+                char id[16];
+                std::snprintf(id, sizeof(id), "-%06u", ++shot);
+                picture = run + id;
+                const bool saved = answerScreenshot(picture);
+                std::fprintf(stderr, "[answer] picture %s %s %s %d,%d floor=%d encounter=%d\n", picture.c_str(),
+                             saved ? "saved" : "watcher", place.kind, place.major, place.minor, place.floor, place.encounter);
+                picture += saved ? ".ppm" : ".png";
+            }
+            if (!capture && beat && ms - lastBeat < 10000u)
+                return;
+            lastBeat = ms;
+            const std::string path = std::string(kBotFolder) + "now.txt", part = path + ".tmp";
+            if (FILE *file = std::fopen(part.c_str(), "w"))
+            {
+                std::fprintf(file, "beat %u frame %u render %u mode answer run %s log %s stage %d floor %d place %d,%d kind %s stuck %d done %d picture %s\n",
+                             ++beat, gameFrame, frames, run.c_str(), log.c_str(), place.stage, place.floor, place.major, place.minor,
+                             place.kind, g_botStuck.load() ? 1 : 0, g_answerStopped.load() ? 1 : 0, picture.empty() ? "-" : picture.c_str());
+                if (std::fclose(file) == 0 && std::rename(part.c_str(), path.c_str()) != 0)
+                {
+                    std::remove(path.c_str());
+                    std::rename(part.c_str(), path.c_str());
+                }
+            }
+        }
+#endif
+        bool isAnswerHelpRequest(std::string_view text)
+        {
+            while (!text.empty())
+            {
+                const size_t first = text.find_first_not_of(" \t\r\n");
+                if (first == std::string_view::npos)
+                    break;
+                text.remove_prefix(first);
+                const auto command = text.substr(0, text.find_first_of(" \t\r\n"));
+                for (const std::string_view name : {"keys", "press", "use", "spots", "shot", "bot", "session", "quit",
+                                                   "field", "scene", "tartarus", "battle", "leave", "auto", "direct"})
+                    if (command == name)
+                        return true;
+                const size_t next = text.find('\n');
+                if (next == std::string_view::npos)
+                    break;
+                text.remove_prefix(next + 1u);
+            }
+            return false;
+        }
+
+        bool watchRequestFile(const char *path, int &waited, bool immediate = false)
+        {
+            const int state = g_liveState.load(std::memory_order_acquire);
+            if (state == 2)
+            {
+                std::remove(path);
+                g_liveState.store(0, std::memory_order_release);
+                return false;
+            }
+            if (!immediate && waited < 20)
+                return false;
+            waited = 0;
+            int taken = 1; // not taken for a second (no live field yet): the file may be a newer one
+            if (state == 1 && !g_liveState.compare_exchange_strong(taken, 0, std::memory_order_acq_rel))
+                return false;
+            FILE *file = std::fopen(path, "rb");
+            if (!file)
+                return false;
+            char text[512] = {};
+            const size_t size = std::fread(text, 1u, sizeof(text) - 1u, file);
+            std::fclose(file);
+            if (size == 0u || text[size - 1u] != '\n')
+                return false; // still being written
+            bool help;
+            {
+                std::lock_guard<std::mutex> lock(g_liveMutex);
+                const std::string_view request(text, size);
+                help = answerSession() && (state != 1 || request != g_liveText) && isAnswerHelpRequest(request);
+                g_liveText.assign(request);
+            }
+            g_liveState.store(1, std::memory_order_release);
+            return help;
+        }
+
+        void answerRestartTick(bool noFrames, bool request, const char *path, int &waited)
+        {
+            static p3fes_story_bot::AnswerHelpWait wait;
+            static bool warned = false;
+            AnswerHelp reason = g_answerHelp.load();
+            if (reason == AnswerHelp::None && noFrames)
+                reason = AnswerHelp::NoFrames;
+            const bool paused = g_answerPaused.load() || g_answerStopped.load();
+            if (reason == AnswerHelp::NoFrames && !paused && !warned)
+                std::fprintf(stderr, "[bot] HELP The Answer game thread stopped producing frames\n");
+            warned = reason == AnswerHelp::NoFrames && !paused;
+            using namespace std::chrono;
+            const auto ms = duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+            if (!wait.expired(static_cast<uint64_t>(ms), reason, request, paused) || g_answerRestarting.load())
+                return;
+            // Check for help that arrived after the final one-second file poll.
+            if (waited != 0 && watchRequestFile(path, waited, true))
+            {
+                wait.expired(static_cast<uint64_t>(ms), reason, true, false);
+                return;
+            }
+            const char *why = "The Answer stopped progressing";
+            if (reason == AnswerHelp::BootTitle)
+                why = "The Answer title did not advance";
+            else if (reason == AnswerHelp::ReturnedToTitle)
+                why = "unexpected title screen";
+            else if (reason == AnswerHelp::NoFrames)
+                why = "the game stands still";
+            botStartAgain(-1, why);
+        }
+
         void watchLiveRequests()
         {
 #if defined(PLATFORM_VITA)
@@ -1128,15 +1481,25 @@ namespace p3fes_debug_warp
             for (int waited = 0;; ++waited)
             {
                 std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                const bool request = watchRequestFile(path, waited);
                 if (botSession()) // the game itself stands still: no frame for four minutes
                 {
                     static uint32_t seen = 0u, same = 0u;
                     const uint32_t now = g_menuFrames.load(std::memory_order_relaxed);
                     same = now == seen ? same + 1u : 0u;
                     seen = now;
-                    if (same == 4u * 60u * 20u)
+                    if (answerSession() && p3fes_native_movie::status() == p3fes_native_movie::Status::Playing)
+                        same = 0u;
+                    if (answerSession())
+                        answerRestartTick(same >= 4u * 60u * 20u, request, path, waited);
+                    else if (same == 4u * 60u * 20u)
                         botStartAgain(g_botDay.load(std::memory_order_relaxed), "the game stands still");
                     static uint32_t beat = 0u; // every ten seconds a small file: whoever watches from outside need not fetch the log
+#if defined(PLATFORM_VITA)
+                    if (answerSession())
+                        answerWatchTick(now);
+                    else
+#endif
                     if (++beat % 200u == 0u)
                         if (FILE *file = std::fopen((std::string(kBotFolder) + "now.txt").c_str(), "w"))
                         {
@@ -1145,32 +1508,6 @@ namespace p3fes_debug_warp
                             std::fclose(file);
                         }
                 }
-                const int state = g_liveState.load(std::memory_order_acquire);
-                if (state == 2)
-                {
-                    std::remove(path);
-                    g_liveState.store(0, std::memory_order_release);
-                    continue;
-                }
-                if (waited < 20)
-                    continue;
-                waited = 0;
-                int taken = 1; // not taken for a second (no live field yet): look again, the file may be a newer one
-                if (state == 1 && !g_liveState.compare_exchange_strong(taken, 0, std::memory_order_acq_rel))
-                    continue;
-                FILE *file = std::fopen(path, "rb");
-                if (!file)
-                    continue;
-                char text[512] = {};
-                const size_t size = std::fread(text, 1u, sizeof(text) - 1u, file);
-                std::fclose(file);
-                if (size == 0u || text[size - 1u] != '\n')
-                    continue; // still being written: look again in a second
-                {
-                    std::lock_guard<std::mutex> lock(g_liveMutex);
-                    g_liveText.assign(text, size);
-                }
-                g_liveState.store(1, std::memory_order_release);
             }
         }
         void readLiveRequests(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -1208,6 +1545,140 @@ namespace p3fes_debug_warp
             return 0u;
         }
 
+        std::string_view answerProcedure(const uint8_t *rdram, uint32_t script, uint32_t size, unsigned procedure)
+        {
+            // FLW0's first section is a table of procedure labels. Validate the guest file's bounds before indexing it.
+            if (!script || size < 48u || script > PS2_RAM_MASK || size - 1u > PS2_RAM_MASK - script ||
+                r32(rdram, script + 8u) != 0x30574C46u || r32(rdram, script + 32u) != 0u)
+                return {};
+            const uint32_t stride = r32(rdram, script + 36u), count = r32(rdram, script + 40u), offset = r32(rdram, script + 44u);
+            if (stride != 32u || offset > size || count > (size - offset) / stride || procedure >= count)
+                return {};
+            const char *name = reinterpret_cast<const char *>(rdram + script + offset + procedure * stride);
+            const char *end = std::find(name, name + 24u, '\0');
+            return {name, static_cast<size_t>(end - name)};
+        }
+
+        void answerState(const uint8_t *rdram, uint32_t gp, const std::vector<Spot> &spots, p3fes_story_bot::State &state)
+        {
+            using p3fes_story_bot::SpotRole;
+            state.stage = static_cast<int>(r32(rdram, kAnswerStage));
+            // The first seven unlocks are the successive entry tests in the hub's f039 script.
+            constexpr unsigned cleared[] = {734u, 722u, 723u, 724u, 725u, 726u, 728u};
+            unsigned door = 0u;
+            while (door < std::size(cleared) && getFlag(rdram, cleared[door]))
+                ++door;
+            for (unsigned flag = 720u; flag <= 734u; ++flag)
+                if (getFlag(rdram, flag))
+                    state.progress |= 1u << (flag - 720u);
+            uint32_t script = r32(rdram, gp - 0x4AC8u), scriptSize = r32(rdram, gp - 0x4ACCu);
+            if (const uint32_t task = r32(rdram, gp - 0x4A88u))
+                if (const uint32_t data = r32(rdram, task + 0x3Cu))
+                {
+                    state.floor = static_cast<int>(r32(rdram, data + 4u));
+                    const uint32_t table = r32(rdram, data + 0x20u);
+                    state.fixedFloor = state.floor < 2 || state.floor >= 400 ||
+                        (table != 0u && r16(rdram, table + 16u * static_cast<unsigned>(state.floor) + 2u) != 0u);
+                    if (r32(rdram, kFieldGlobal + 0x1148u) && r32(rdram, kFieldGlobal + 0x1144u)) // the made floors have no such table
+                        state.fixedFloor = true;
+                    if (!state.fixedFloor)
+                    {
+                        script = r32(rdram, data + 0x34u);
+                        scriptSize = r32(rdram, data + 0x38u);
+                    }
+                }
+            state.spotActive = g_useSpot >= 0;
+            state.saveReady = answerSession() && state.control && !state.saveMenu && !state.fight && !state.choice &&
+                (state.sequence == 2 || state.sequence == 5);
+            const uint32_t count = r32(rdram, kFieldGlobal + 0x1144u), table = r32(rdram, kFieldGlobal + 0x1148u);
+            // The hub: a dungeon's own doors to the floors it has reached (word 0 of the row is their flag) save the climb.
+            unsigned warp = 0u;
+            if (state.major == 39 && table)
+            {
+                constexpr unsigned kDoors[] = {6u, 8u, 10u, 13u, 16u, 19u, 22u, 25u};
+                for (uint32_t row = 0u; row < count && row < 64u && door < 7u; ++row)
+                    if (const unsigned procedure = r16(rdram, table + row * 44u + 16u), flag = r32(rdram, table + row * 44u);
+                        procedure > kDoors[door] && procedure < kDoors[door + 1u] && procedure > warp && flag != 0xFFFFFFFFu && getFlag(rdram, flag))
+                        warp = procedure;
+            }
+            state.saveSpot = -1;
+            for (size_t i = 0u; i < spots.size(); ++i)
+            {
+                const Spot &spot = spots[i];
+                const unsigned row = spot.id & 0x3FFu;
+                SpotRole role = spot.shadow ? SpotRole::Shadow : SpotRole::Other;
+                if (!spot.person && table && row < count)
+                {
+                    const unsigned procedure = r16(rdram, table + row * 44u + 16u);
+                    role = p3fes_story_bot::answerHitRole(state.major, state.fixedFloor ? -1 : state.floor, procedure, door);
+                    if (warp != 0u && (procedure == warp || role == SpotRole::Forward))
+                        role = procedure == warp ? SpotRole::Forward : SpotRole::Ignore;
+                    if (state.major == 39 && procedure == 25u && getFlag(rdram, 732u)) // done: the way on is the door in the middle of the hub
+                        role = SpotRole::Ignore;
+                    if (role == SpotRole::Other)
+                        role = p3fes_story_bot::answerScriptRole(answerProcedure(rdram, script, scriptSize, procedure));
+                    if (state.major == 5 && role == SpotRole::Return) // the mall: the golden door back is the story's way
+                        role = SpotRole::Forward;
+                    if (state.major == 4 && state.minor == 10 && role == SpotRole::Other) // the lounge: down to the Desert of Doors, and the way to the Velvet Room
+                        role = procedure == 24u ? SpotRole::Forward : row == 6u ? SpotRole::Ignore : role;
+                }
+                if (role == SpotRole::Save && state.saveReady)
+                    state.saveSpot = static_cast<int>(i);
+                state.roles.push_back(role);
+                state.ids.push_back(spot.id);
+            }
+            // Who stands in the way out is the device itself, or somebody who asks the same.
+            for (size_t i = 0u; i < spots.size(); ++i)
+                for (size_t k = 0u; k < spots.size() && state.floor >= 2 && spots[i].person && !spots[i].shadow; ++k)
+                    if (state.roles[k] == SpotRole::Return && !spots[k].person && std::hypot(spots[i].x - spots[k].x, spots[i].z - spots[k].z) < 250.0f)
+                        state.roles[i] = SpotRole::Return;
+        }
+
+        bool answerTitle(const uint8_t *rdram, uint32_t gp, bool playing)
+        {
+            if (!answerSession())
+                return false;
+            const uint32_t root = r32(rdram, gp - 0x4968u);
+            const bool active = root && (r32(rdram, root) & 1u) != 0u;
+            if (!active)
+                return false;
+            const unsigned state = r32(rdram, root + 4u), cursor = r32(rdram, root + 0x4520u);
+            if (playing && state != 8u && state != 9u)
+                return false; // the title task can still be cleaning up while the campaign initializes
+            static unsigned frames = 0u;
+            const auto button = p3fes_story_bot::answerTitleButton(state, cursor, g_answerResume);
+            const bool booting = !playing && !g_answerStopped.load() && !g_answerPaused.load();
+            ps2PadBot(booting && ++frames % 24u < 4u ? button : 0u);
+            static unsigned waiting = 0u, lastState = 0u, lastCursor = 0u;
+            waiting = booting && button && state == lastState && cursor == lastCursor ? waiting + 1u : 0u;
+            lastState = state;
+            lastCursor = cursor;
+            if (booting && g_botStuck.exchange(waiting >= 90u * 30u, std::memory_order_relaxed) && waiting < 90u * 30u)
+                std::fprintf(stderr, "[bot] goes on from the title\n");
+            if (waiting == 90u * 30u)
+                std::fprintf(stderr, "[bot] HELP The Answer title did not advance, state=%u cursor=%u\n", state, cursor);
+            if (booting)
+                g_answerHelp.store(waiting >= 90u * 30u ? AnswerHelp::BootTitle : AnswerHelp::None);
+#if defined(PLATFORM_VITA)
+            const std::lock_guard<std::mutex> lock(g_answerPlaceMutex);
+            g_answerPlace = {g_answerStopped.load() ? "done" : "title", static_cast<int>(state), -1};
+            g_answerPictureRequested = g_answerPictureRequested || waiting == 90u * 30u;
+#endif
+            return true;
+        }
+
+        void answerLoadout(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            // The Journey's test loadout. Keep the equipped test Persona after tutorial or battle scripts replace it.
+            uint32_t result = 0u;
+            for (unsigned id : {62u, 104u, 111u})
+                if (stockSlot(rdram, id) == 12u)
+                    callGuest(runtime->lookupFunction(kDatPersonaAdd), rdram, ctx, runtime, id, 0u, 0u, 0u, result);
+            const unsigned slot = stockSlot(rdram, 111u);
+            if (slot < 12u && callGuest(runtime->lookupFunction(0x0016C860u), rdram, ctx, runtime, 1u, 0u, 0u, 0u, result) && result != 111u)
+                callGuest(runtime->lookupFunction(kDatPersonaEquip), rdram, ctx, runtime, slot, 0u, 0u, 0u, result);
+        }
+
         // Once per game frame: tells the test menu where the game is and applies what the user chose there.
         void menuFrame(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
@@ -1219,9 +1690,38 @@ namespace p3fes_debug_warp
             const int seq = admini ? static_cast<int8_t>(rdram[(admini + 8u) & PS2_RAM_MASK]) : -1;
             const int next = admini ? static_cast<int8_t>(rdram[(admini + 9u) & PS2_RAM_MASK]) : -1;
             const bool field = r32(rdram, kFieldGlobal) != 0u, dungeon = r32(rdram, gp - 0x4A88u) != 0u;
+            static bool answerStarted = false;
+            static bool answerEnding = false;
+            if (answerTitle(rdram, gp, answerStarted))
+            {
+                if (answerStarted && answerEnding && !g_answerStopped.exchange(true))
+                {
+                    g_bot.start(false, false, true);
+                    std::fprintf(stderr, "[answer] complete, returned to title\n");
+                }
+                else if (answerStarted && !g_answerStopped.load() &&
+                         g_answerHelp.exchange(AnswerHelp::ReturnedToTitle) != AnswerHelp::ReturnedToTitle)
+                {
+                    std::fprintf(stderr, "[bot] HELP The Answer returned to the title before the last story stage\n");
+                }
+                return;
+            }
+            if (answerSession())
+            {
+                const AnswerHelp help = g_answerHelp.load();
+                if (help == AnswerHelp::BootTitle || help == AnswerHelp::ReturnedToTitle)
+                    g_answerHelp.store(AnswerHelp::None);
+            }
+            if (answerSession() && !answerStarted && !g_answerStopped.load() && answerScenario(rdram, gp) && seq >= 0)
+            {
+                answerStarted = true;
+                char start[] = "bot 1\n";
+                std::fprintf(stderr, "[answer] title route: %s\n", g_answerResume ? "load slot 1" : "new game");
+                applyLines(start, rdram, ctx, runtime);
+            }
             static int emptyFrames = 0;
             emptyFrames = g_sceneRuns && seq == 0 && next == -1 && !field ? emptyFrames + 1 : 0;
-            if (emptyFrames == 20) // sequence 0 stays empty: back to the lounge
+            if (emptyFrames == 20 && !g_bot.answer()) // sequence 0 stays empty: back to the Journey lounge
             {
                 g_sceneRuns = false;
                 std::fprintf(stderr, "[p3fes-warp] the scene is over\n");
@@ -1246,7 +1746,7 @@ namespace p3fes_debug_warp
             }
             useSpotFrame(rdram, getRegU32(ctx, 28), field);
             static bool botStarted = false;
-            if (botSession() && !botStarted) // PS2X_PAD_SCRIPT has pressed cross from the title to the saved game
+            if (botSession() && !answerSession() && !botStarted) // PS2X_PAD_SCRIPT has pressed cross from the title to the saved game
             {
                 static int ready = 0;
                 ready = field && next < 0 ? ready + 1 : 0;
@@ -1265,7 +1765,7 @@ namespace p3fes_debug_warp
                     applyLines(listed && stops[at].explore ? startAll : start, rdram, ctx, runtime);
                 }
             }
-            if (botSession() && g_bot.running())
+            if (botSession() && !answerSession() && g_bot.running())
             {
                 static int logDay = -1000, notice = -1;
                 const int day = static_cast<int16_t>(r32(rdram, kDatDay) & 0xFFFFu);
@@ -1308,9 +1808,15 @@ namespace p3fes_debug_warp
                 now.dungeon = dungeon;
                 now.cardWrites = g_ps2CardWrites.load(std::memory_order_relaxed);
                 const auto message = p3fes_native_present::messageSeen();
+                now.saveMenu = message.save;
                 now.date = message.date;
                 now.control = field && next < 0 && fieldEventState(rdram, getRegU32(ctx, 28)) == 1u;
-                const std::vector<Spot> spots = field && message.date && next < 0 ? spotsOf(rdram, getRegU32(ctx, 28)) : std::vector<Spot>{};
+                if (g_bot.answer())
+                {
+                    now.control = now.control && !message.camp && !message.save;
+                    now.date = !message.save && !message.camp; // a walkable Answer room can have no date panel
+                }
+                const std::vector<Spot> spots = field && now.date && next < 0 ? spotsOf(rdram, gp) : std::vector<Spot>{};
                 now.spots = static_cast<int>(spots.size());
                 // where one can save: the visitors' book of the lounge, the clock in the hall of Tartarus
                 const uint32_t book = g_placeMajor == 7 && g_placeMinor == 2 ? 5u : g_placeMajor == 32 && g_placeMinor == 2 ? 4u : 0xFFFFu;
@@ -1326,7 +1832,81 @@ namespace p3fes_debug_warp
                 now.talking = message.open;
                 now.talk = message.content;
                 now.choice = message.choice;
+                if (g_bot.answer())
+                {
+                    const auto film = p3fes_native_movie::status();
+                    now.film = film == p3fes_native_movie::Status::Pending || film == p3fes_native_movie::Status::Playing;
+                    answerState(rdram, gp, spots, now);
+                    if (now.sequence == 3 && g_answerSceneMajor >= 0)
+                        now.major = g_answerSceneMajor, now.minor = g_answerSceneMinor;
+                    if (answerSession())
+                    {
+                        answerEnding = answerEnding || now.stage >= 14 || (now.stage == 13 && getFlag(rdram, 732u));
+                        // a floor it had not reached before is progress as well
+                        static int highest = 0;
+                        if (now.floor > highest && now.floor < 400)
+                            highest = now.floor;
+                        g_answerRetryKey.store(highest * 0x100000 + now.stage * 32768 + static_cast<int>(now.progress), std::memory_order_relaxed);
+                    }
+                    if (now.control && g_menuFrames.load(std::memory_order_relaxed) % 30u == 0u && !g_bot.saving())
+                        answerLoadout(rdram, ctx, runtime);
+                }
+                if (g_bot.answer())
+                {
+                    // Alone and confused by a boss (floor 47) Aigis did not get to attack for eleven minutes. After a minute and a half
+                    // every action of the party is a hit on all enemies (84, Megidolaon).
+                    static unsigned fightFrames = 0u;
+                    fightFrames = now.fight ? fightFrames + 1u : 0u;
+                    if (fightFrames > 90u * 30u && !g_bot.paused())
+                        g_skills.my = {84u, 0u};
+                    else if (fightFrames == 0u && g_skills.my.skill == 84u)
+                        g_skills.my = {};
+                }
                 const p3fes_story_bot::Action todo = g_bot.frame(now);
+                if (answerSession())
+                {
+                    const bool stuck = g_bot.stuck() && !g_bot.paused();
+                    g_botStuck.store(stuck, std::memory_order_relaxed);
+                    g_answerHelp.store(stuck && !g_bot.saving() ? AnswerHelp::Stalled : AnswerHelp::None);
+                }
+                if (todo == p3fes_story_bot::Action::OpenSave)
+                {
+                    uint32_t result = 0u;
+                    g_answerDirectSave = callGuest(runtime->lookupFunction(kSaveStartCmd), rdram, ctx, runtime, 0u, 0u, 0u, 0u, result) && result == 1u;
+                    if (!g_answerDirectSave)
+                        g_bot.checkpoint(false);
+                    else
+                        std::fprintf(stderr, "[answer] checkpoint stage=%d floor=%d place=%d,%d\n", now.stage, now.floor, now.major, now.minor);
+                }
+                if (todo == p3fes_story_bot::Action::Saved || todo == p3fes_story_bot::Action::RetrySave)
+                {
+                    if (g_answerDirectSave)
+                    {
+                        // The bot issued the start call, so it also owns the script's task slot.
+                        w32(rdram, gp - 0x4CF0u, 0u);
+                        g_answerDirectSave = false;
+                    }
+                    if (todo == p3fes_story_bot::Action::Saved)
+                    {
+                        ps2FlushMemoryCards();
+                        g_answerResume = g_answerResume || answerCheckpointOnCard();
+                    }
+                    const bool saved = todo == p3fes_story_bot::Action::Saved && g_answerResume;
+                    std::fprintf(stderr, "[answer] %s stage=%d floor=%d place=%d,%d\n",
+                                 saved ? "saved slot 1" : "checkpoint retry", now.stage, now.floor, now.major, now.minor);
+                    g_bot.checkpoint(saved);
+                }
+#if defined(PLATFORM_VITA)
+                if (answerSession())
+                {
+                    const char *kind = now.fight ? "fight" : now.saveMenu ? "save-menu" : message.camp ? "camp-menu" : now.sequence == 7 ? "shop-menu" :
+                        now.choice ? "choice-menu" : now.sequence == 3 ? "scene" : now.floor >= 0 ? "floor" : now.field ? "place" : "loading";
+                    const std::lock_guard<std::mutex> lock(g_answerPlaceMutex);
+                    g_answerPlace = {kind, now.major, now.minor, now.stage, now.floor, now.fight ? g_answerEncounter : -1,
+                                     now.sequence == 3 && now.next == -1};
+                    g_answerPictureRequested = g_bot.wantsPicture() || g_answerPictureRequested;
+                }
+#endif
                 if (todo == p3fes_story_bot::Action::UseSpot)
                 {
                     g_useSpot = g_bot.spot();
@@ -1339,7 +1919,7 @@ namespace p3fes_debug_warp
                     std::snprintf(go, sizeof(go), "field %d,%d\n", g_bot.goal().first, g_bot.goal().second);
                     applyLines(go, rdram, ctx, runtime);
                 }
-                if (todo == p3fes_story_bot::Action::SkipTime)
+                if (todo == p3fes_story_bot::Action::SkipTime && !g_bot.answer())
                 {
                     char skip[] = "skiptime\n";
                     applyLines(skip, rdram, ctx, runtime);
@@ -1357,6 +1937,13 @@ namespace p3fes_debug_warp
             state.speedups = g_new;
             state.hd = p3fes_hd_textures::on();
             state.pace = g_pace;
+            if (const auto film = p3fes_native_movie::status(); g_testFilm && (film == p3fes_native_movie::Status::Finished || film == p3fes_native_movie::Status::Failed))
+            {
+                g_testFilm = false;
+                p3fes_native_movie::reset();
+                p3fes_native_present::setHostPresentationPaused(false);
+                std::fprintf(stderr, "[p3fes-warp] film ended, %s\n", film == p3fes_native_movie::Status::Finished ? "good" : "FAILED");
+            }
             state.measure = g_ps2Measuring.load(std::memory_order_relaxed);
             state.day = static_cast<int16_t>(r32(rdram, kDatDay) & 0xFFFFu);
             state.time = rdram[kDatTime & PS2_RAM_MASK];
@@ -1391,6 +1978,8 @@ namespace p3fes_debug_warp
             {
                 g_placeMajor = static_cast<int>(r32(rdram, getRegU32(ctx, 5) + 12u));
                 g_placeMinor = static_cast<int>(r32(rdram, getRegU32(ctx, 5) + 16u));
+                g_answerSceneMajor = g_placeMajor;
+                g_answerSceneMinor = g_placeMinor;
             }
             if (g_cfg.log)
             {
@@ -1408,6 +1997,16 @@ namespace p3fes_debug_warp
                 std::fprintf(stderr, "\n");
             }
             g_changeOriginal(rdram, ctx, runtime);
+        }
+
+        void encounterHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            if (g_bot.running() && g_bot.answer() && ctx->pc == 0x002FF3E0u)
+            {
+                g_answerEncounter = static_cast<int>(getRegU32(ctx, 4) & 0xFFFFu);
+                answerLoadout(rdram, ctx, runtime);
+            }
+            g_encounterOriginal(rdram, ctx, runtime);
         }
 
         void fieldCreateHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -1429,6 +2028,9 @@ namespace p3fes_debug_warp
         void addHpHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
             const uint32_t unit = getRegU32(ctx, 4);
+            // The Answer's bot only attacks with the weapon, and there are enemies it heals: with them the fight never ended.
+            if (g_bot.running() && g_bot.answer() && ctx->pc == kDatCalcAddHp && static_cast<int32_t>(getRegU32(ctx, 5)) > 0 && (r32(rdram, unit) & 4u) != 0u)
+                SET_GPR_S32(ctx, 5, -1);
             if (g_bot.running() && ctx->pc == kDatCalcAddHp && static_cast<int32_t>(getRegU32(ctx, 5)) < 0 && (r32(rdram, unit) & 4u) != 0u)
             {
                 // Half of what is left and a little more. Never all at once: fights of the story wait for things that happen
@@ -1459,6 +2061,18 @@ namespace p3fes_debug_warp
                         return callGuest(runtime->lookupFunction(kSkillCandidates), rdram, ctx, runtime, action,
                                          action + 0x88u, skill, 0u, scope);
                     });
+            if (g_bot.running() && g_bot.answer() && ctx->pc == kActionReady)
+            {
+                // Spells that kill at once end the game whatever HP Aigis has, and charmed or confused she never gets to attack: the
+                // bot's enemies cast a little fire instead, on one (1) or on all (4).
+                namespace skills = p3fes_debug_skills;
+                const uint32_t action = getRegU32(ctx, 4), unit = skills::unitOf(rdram, action), skill = skills::get16(rdram, action + 0x6Eu);
+                if (unit != 0u && skills::isEnemy(rdram, unit) && skills::get16(rdram, action + 0x6Cu) == skills::kCommandSkill && skill >= 45u && skill <= 65u)
+                {
+                    const bool one = skill == 45u || skill == 47u || skill == 51u || skill == 53u || skill == 57u || skill == 59u || skill == 61u || skill == 63u;
+                    skills::put16(rdram, action + 0x6Eu, one ? 1u : 4u);
+                }
+            }
             g_readyOriginal(rdram, ctx, runtime);
         }
 
@@ -1482,6 +2096,11 @@ namespace p3fes_debug_warp
             {
                 using Clock = std::chrono::steady_clock;
                 const Clock::time_point now = Clock::now();
+                if (answerSession() && !g_fieldSeen)
+                {
+                    readLiveRequests(rdram, ctx, runtime);
+                    menuFrame(rdram, ctx, runtime);
+                }
                 if (!g_fieldSeen)
                 {
                     if (r32(rdram, kFieldGlobal) != 0u)
@@ -1674,6 +2293,14 @@ namespace p3fes_debug_warp
         }
     }
 
+#if defined(PLATFORM_VITA)
+    void answerPicturePresented()
+    {
+        if (answerSession())
+            g_answerPictures.fetch_add(1u, std::memory_order_relaxed);
+    }
+#endif
+
     bool install(PS2Runtime &runtime)
     {
         g_cfg = Config{};
@@ -1760,6 +2387,12 @@ namespace p3fes_debug_warp
         g_cfg.at = readSeconds("P3FES_WARP_AT", 5.0);
         g_cfg.battleAt = readSeconds("P3FES_WARP_BATTLE_AT", -1.0);
         g_cfg.dumpEncounters = static_cast<uint32_t>(readSeconds("P3FES_WARP_DUMP_ENC", 0.0));
+        if (answerSession())
+        {
+            g_cfg.field = g_cfg.tartarus = g_cfg.battle = g_cfg.raw = g_cfg.menu = g_cfg.foeHp = false;
+            g_cfg.save = 0u;
+            g_cfg.setFlags.clear();
+        }
 
         const bool wanted = g_cfg.live || g_cfg.log || !g_cfg.setFlags.empty() || !g_cfg.logFlags.empty() || g_cfg.logTasks || g_cfg.menu || g_cfg.save != 0u || g_cfg.hpSet || g_cfg.field || g_cfg.tartarus || g_cfg.battle || g_cfg.raw;
         if (!wanted)
@@ -1770,6 +2403,11 @@ namespace p3fes_debug_warp
         const bool change = installOne(runtime, kAdminiChangeSeq, &changeSeqHook, g_changeOriginal);
         const bool para = installOne(runtime, kScrGetIntPara, &paraHook, g_paraOriginal);
         const bool update = installOne(runtime, kKwlnUpdate, &updateHook, g_updateOriginal);
+        if (answerSession())
+        {
+            g_answerResume = answerCheckpointOnCard();
+            installOne(runtime, 0x002FF3E0u, &encounterHook, g_encounterOriginal);
+        }
         if (g_cfg.live)
         {
             installOne(runtime, kDatCalcAddHp, &addHpHook, g_addHpOriginal);

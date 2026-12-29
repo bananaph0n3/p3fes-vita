@@ -32,7 +32,7 @@
 set -Eeuo pipefail
 
 EXPECTED_ELF_SHA1=3929cd7c02be944f25ec6b924e5f1eab9bc5e9cb
-TITLE_ID=P3FES0001
+TITLE_ID=P3FESVITA
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
 

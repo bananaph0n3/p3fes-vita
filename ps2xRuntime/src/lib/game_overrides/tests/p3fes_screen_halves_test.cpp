@@ -180,6 +180,45 @@ void draw(const std::vector<Piece> &all, bool join, unsigned seed)
         std::printf("FAILED: no frame\n"), std::exit(1);
 }
 
+static void projectedReticle()
+{
+    using Placement = nr::Renderer::ScreenPlacement;
+    std::vector<uint8_t> ram(0x800000u);
+    const uint32_t task = 0x100000u;
+    std::memcpy(ram.data() + 0x7D2CF0u - 0x4C68u, &task, sizeof task);
+    std::memcpy(ram.data() + task, "battle panel draw", sizeof "battle panel draw");
+    present::setGuestMemory(ram.data());
+
+    const auto rectangle = [](float x, float y, float width, float height, const char *texture) {
+        const nr::ScreenVertex a{x, y, 1.0f, 0, 0, {255, 255, 255, 255}};
+        const nr::ScreenVertex b{x + width, y, 1.0f, 1, 0, a.color};
+        const nr::ScreenVertex c{x + width, y + height, 1.0f, 1, 1, a.color};
+        const nr::ScreenVertex d{x, y + height, 1.0f, 0, 1, a.color};
+        present::drawScreenHalves({a, b, c, a, c, d}, 640, 448, texture, {});
+    };
+
+    // The target's 58x56 ring and 90x17 gauge move together. Exercise both
+    // sides of the HUD left/centre threshold (0.4 * 640) with a subpixel step.
+    for (const float x : {196.4f, 196.6f})
+    {
+        present::beginFrame({});
+        rectangle(40, 300, 126, 126, "t5");
+        present::setProjectedScreen(true);
+        rectangle(x, 175, 58, 56, "t1");
+        rectangle(x + 29, 203, 90, 17, "t1");
+        present::setProjectedScreen(false);
+        present::endFrame();
+        if (!present::renderHostFrame() || g_seen.size() != 6u)
+            std::exit(1);
+        if (g_seen.front().placement != static_cast<int>(Placement::Left))
+            std::exit(1);
+        for (size_t i = 2; i < g_seen.size(); ++i)
+            if (g_seen[i].placement != static_cast<int>(Placement::Stretch))
+                std::printf("FAILED: projected target piece %zu at x=%.1f, placement %d\n", i, x, g_seen[i].placement), std::exit(1);
+    }
+    present::setGuestMemory(nullptr);
+}
+
 int main()
 {
     present::setActive(true);
@@ -192,6 +231,7 @@ int main()
             c = i % 2 ? 255u : static_cast<unsigned char>(pick(256));
         present::defineTexture(t, 1);
     }
+    projectedReticle();
     unsigned draws[2]{};
     unsigned long long triangles = 0u;
     for (int round = 0; round < 40000; ++round)

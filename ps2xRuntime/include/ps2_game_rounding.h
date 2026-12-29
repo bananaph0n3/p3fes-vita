@@ -3,6 +3,7 @@
 // The PS2 cuts results off instead of rounding them, and the game counts on it: with "nearest" a fighter who attacks someone
 // exactly in front of him turns by 360 - 360 = 0 degrees for ever and the fight stands still.
 
+#include <bit>
 #include <cfenv>
 #include <cstdint>
 
@@ -29,5 +30,13 @@ inline void keep()
     if (std::fegetround() != wanted && std::fesetround(wanted) == 0)
         ++g_lost;
 #endif
+}
+
+// a / b rounded to the nearest number whatever the thread's rounding is: the PS2 cuts off sums and products, not quotients. For
+// normal numbers. The quotient of two floats never lies in the middle between two others, so half a digit more and cutting is enough.
+inline float quotient(float a, float b)
+{
+    const uint64_t bits = std::bit_cast<uint64_t>(static_cast<double>(a) / static_cast<double>(b)) + 0x10000000u;
+    return static_cast<float>(std::bit_cast<double>(bits & ~uint64_t{0x1FFFFFFFu}));
 }
 }

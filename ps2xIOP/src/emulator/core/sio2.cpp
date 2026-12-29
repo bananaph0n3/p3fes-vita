@@ -20,6 +20,7 @@
 #endif
 
 std::atomic<unsigned> g_ps2CardWrites{0u}; // how often the game has written to a memory card (story bot)
+void (*g_ps2CardWritten)(const char *path) = nullptr; // called after a card file was written (the save data of the Vita follows it)
 
 namespace ps2x::iop::detail
 {
@@ -119,6 +120,8 @@ namespace ps2x::iop::detail
                 good = std::fclose(file) == 0 && good;
                 if (!good)
                     std::cerr << "[SIO2] memory card " << path << " could not be written" << std::endl;
+                else if (g_ps2CardWritten)
+                    g_ps2CardWritten(path.c_str());
             }
 
             std::mutex m_mutex;
@@ -213,7 +216,10 @@ namespace ps2x::iop::detail
                 return;
             }
             file.write(reinterpret_cast<const char *>(m_image.data()), static_cast<std::streamsize>(m_image.size()));
+            file.close();
             m_fileExists = static_cast<bool>(file);
+            if (m_fileExists && g_ps2CardWritten)
+                g_ps2CardWritten(m_path.c_str());
             std::cerr << "[SIO2] memory card created at " << m_path << std::endl;
             return;
         }

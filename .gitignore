@@ -36,3 +36,6 @@ build-*/
 p3fes/output/
 __pycache__/
 /dist/
+/make-game/
+/YOUR-GAME/
+*.iso

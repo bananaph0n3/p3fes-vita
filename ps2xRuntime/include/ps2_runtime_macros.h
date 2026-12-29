@@ -245,6 +245,21 @@ PS2_FLOAT_NOINLINE inline float ps2_fmul_slow(float a, float b)
     return ps2_from_double(ps2_to_double(a) * ps2_to_double(b));
 }
 
+// A quotient or square root of binary32 operands cannot be a binary32
+// midpoint. Binary64 has enough precision to tell which side it lies on
+// even under chop. Round away the extra 29 fraction bits before narrowing.
+inline double ps2_round_float_nearest(double value)
+{
+    const uint64_t bits = std::bit_cast<uint64_t>(value) + 0x10000000u;
+    return std::bit_cast<double>(bits & ~uint64_t{0x1FFFFFFFu});
+}
+
+inline float ps2_from_double_nearest(double value)
+{
+    // Keep the PS2's flush threshold before rounding and its exponent-255 range.
+    return ps2_from_double(std::fabs(value) < 0x1p-126 ? value : ps2_round_float_nearest(value));
+}
+
 // A zero divisor gives +-max with the sign of fs xor ft.
 PS2_FLOAT_NOINLINE inline float ps2_fdiv_slow(float a, float b)
 {
@@ -252,10 +267,7 @@ PS2_FLOAT_NOINLINE inline float ps2_fdiv_slow(float a, float b)
     const uint32_t ub = std::bit_cast<uint32_t>(b);
     if ((ub & PS2_FLOAT_EXP_MASK) == 0u)
         return std::bit_cast<float>(((ua ^ ub) & PS2_FLOAT_SIGN_MASK) | PS2_FLOAT_MAX_BITS);
-    const float r = a / b;
-    if (!(ps2_fspecial(a) | ps2_fspecial(b) | ps2_fspecial(r)))
-        return r;
-    return ps2_from_double(ps2_to_double(a) / ps2_to_double(b));
+    return ps2_from_double_nearest(ps2_to_double(a) / ps2_to_double(b));
 }
 
 // sqrt(|ft|); the result is never negative, sqrt(-0) is +0.
@@ -263,7 +275,7 @@ PS2_FLOAT_NOINLINE inline float ps2_fsqrt_slow(float a)
 {
     if ((std::bit_cast<uint32_t>(a) & PS2_FLOAT_EXP_MASK) == 0u)
         return 0.0f;
-    return ps2_from_double(std::sqrt(std::fabs(ps2_to_double(a))));
+    return ps2_from_double_nearest(std::sqrt(std::fabs(ps2_to_double(a))));
 }
 
 // fs / sqrt(|ft|). The sign of ft is ignored everywhere, so a zero ft gives +-max with the sign of fs alone.
@@ -272,20 +284,16 @@ PS2_FLOAT_NOINLINE inline float ps2_frsqrt_slow(float a, float b)
     if ((std::bit_cast<uint32_t>(b) & PS2_FLOAT_EXP_MASK) == 0u)
         return std::bit_cast<float>((std::bit_cast<uint32_t>(a) & PS2_FLOAT_SIGN_MASK) | PS2_FLOAT_MAX_BITS);
     // The root is rounded to a float before the division, as on the hardware.
-    const float root = ps2_from_double(std::sqrt(std::fabs(ps2_to_double(b))));
-    return ps2_from_double(ps2_to_double(a) / static_cast<double>(root));
+    const float root = ps2_fsqrt_slow(b);
+    return ps2_from_double_nearest(ps2_to_double(a) / static_cast<double>(root));
 }
 
-// True when a, b and the host result r are all normal numbers, so r is also the PS2 result.
-inline bool ps2_fall_normal(float a, float b, float r)
+// Check the range before narrowing. Under chop an overflowing conversion can
+// produce FLT_MAX and hide the need for the PS2 exponent-255 slow path.
+inline bool ps2_fnormal_double(double value)
 {
-    // Doubling drops the sign; adding one exponent step wraps exponent 255 round to 0 next to exponent 0.
-    const uint32_t sa = std::bit_cast<uint32_t>(a) * 2u + 0x01000000u;
-    const uint32_t sb = std::bit_cast<uint32_t>(b) * 2u + 0x01000000u;
-    const uint32_t sr = std::bit_cast<uint32_t>(r) * 2u + 0x01000000u;
-    uint32_t lowest = sa < sb ? sa : sb;
-    lowest = lowest < sr ? lowest : sr;
-    return lowest >= 0x02000000u;
+    const uint32_t exponent = static_cast<uint32_t>(std::bit_cast<uint64_t>(value) >> 52) & 0x7FFu;
+    return exponent - (1023u - 126u) < 254u;
 }
 
 // The same test on the result alone. An exponent-255 operand always leaves exponent 255 in the host result
@@ -315,20 +323,32 @@ inline float ps2_fmul(float a, float b)
 
 inline float ps2_fdiv(float a, float b)
 {
-    const float r = a / b;
-    return ps2_fall_normal(a, b, r) ? r : ps2_fdiv_slow(a, b);
+    if (ps2_fnormal(a) && ps2_fnormal(b))
+    {
+        const double result = ps2_round_float_nearest(static_cast<double>(a) / static_cast<double>(b));
+        if (ps2_fnormal_double(result))
+            return static_cast<float>(result);
+    }
+    return ps2_fdiv_slow(a, b);
 }
 
 inline float ps2_fsqrt(float a)
 {
-    const float r = std::sqrt(a);
-    return ps2_fall_normal(a, a, r) ? r : ps2_fsqrt_slow(a);
+    if ((std::bit_cast<uint32_t>(a) - 0x00800000u) < 0x7F000000u)
+        return static_cast<float>(ps2_round_float_nearest(std::sqrt(static_cast<double>(a))));
+    return ps2_fsqrt_slow(a);
 }
 
 inline float ps2_frsqrt(float a, float b)
 {
-    const float r = a / std::sqrt(b);
-    return ps2_fall_normal(a, b, r) ? r : ps2_frsqrt_slow(a, b);
+    if (ps2_fnormal(a) && (std::bit_cast<uint32_t>(b) - 0x00800000u) < 0x7F000000u)
+    {
+        const double root = ps2_round_float_nearest(std::sqrt(static_cast<double>(b)));
+        const double result = ps2_round_float_nearest(static_cast<double>(a) / root);
+        if (ps2_fnormal_double(result))
+            return static_cast<float>(result);
+    }
+    return ps2_frsqrt_slow(a, b);
 }
 
 enum class Ps2VecOp

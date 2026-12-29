@@ -1,69 +1,56 @@
 # Installing on a PS Vita
 
-## You need
+## What you need
 
-- A PS Vita or PS TV with custom firmware (HENkaku or Ensō) and [VitaShell](https://github.com/TheOfficialFloW/VitaShell)
-- `libshacccg.suprx`, the shader compiler that many homebrew games use. If you don't have it, the homebrew app ShaRKF00D installs it for you.
-- About 6 GB free on `ux0:`
-- **Your own copy** of Persona 3 FES for PS2, USA version, `SLUS-21621`, as an ISO. Other regions don't work.
+- A PS Vita or PS TV with custom firmware (HENkaku or Ensō), VitaShell, and **Enable Unsafe Homebrew** turned on in HENkaku Settings.
+- `libshacccg.suprx`. The homebrew app ShaRKF00D can install it.
+- An ISO of your own Persona 3 FES USA disc (`SLUS-21621`). For the first start, leave space for both the ISO and the files the port installs.
 
-Recommended: the plugin **CapUnlocker** in the `*KERNEL` part of your taiHEN config. It opens the Vita's fourth processor core to the port, which
-helps in Tartarus and in fights. The port runs without it.
+Translations based on the USA disc generally work. Only a Spanish undub was tested, alongside the original USA disc. PAL and Japanese discs do not work. Direct Commands, the Test Menu, and the port's question at New Game stay in English.
 
-## 1. Get the VPK
+## Build and install
 
-There is no download in this repository yet. Build it from your own disc, see [Building](#building).
+1. On 64-bit Windows 10 or 11, extract the project ZIP to a short folder path without spaces. Allow about 20 GB of free space and an internet connection for the build tools.
+2. Drop your original USA ISO onto `MAKE-GAME.bat`, or start the batch file and choose the ISO. If interrupted, start it again.
+3. Install `YOUR-GAME/P3FES-Vita.vpk` with VitaShell. The VPK contains no art or cutscenes.
+4. Copy the ISO you want to play into `ux0:data/p3fes/`. This can be the original USA ISO or a translation based on it.
+5. Start the game. The first start installs the disc files. The port sets the Vita's clock itself.
 
-Copy the `.vpk` file to the Vita with VitaShell and install it there.
+## Optional HD files
 
-## 2. Prepare the game's files
+Both packs go next to the ISO in `ux0:data/p3fes/`. Build either pack on Windows with a graphics card that supports Vulkan. Use the original USA ISO to make the packs.
 
-1. On a PC, open frangarcj's **[data tool](https://frangarcj.github.io/p3fes-recompiled/)** in Chrome or Edge.
-2. Pick your ISO and save the zip. It is made inside your browser, and nothing is uploaded.
-3. Extract the zip to the root of `ux0:`. You should then have the folder `ux0:data/p3fes/`.
+| Pack | How to make it |
+| --- | --- |
+| `P3FES-HD-Art.pak` | Run `MAKE-GAME.bat --hd-art` in Command Prompt. The pack leaves out letters and images with words. |
+| `P3FES-HD-Cutscenes.pak` | Run `HD-CUTSCENES.bat`. It can take hours. Start it again after an interruption to resume. |
 
-## 3. Settings for this fork
+Copy the finished packs from `YOUR-GAME/data/p3fes/`. You can rename them as long as they end in `.pak`. The port identifies cutscenes by the `P3FC` file header and art by `P3FA`.
 
-Open `ux0:data/p3fes/runtime.cfg` in a text editor and add these two lines. They put the sound chip's work on a core of its own:
+Without the HD cutscene pack, films use the disc's picture. Sound always comes from the disc. Supported translation subtitles still appear over HD video. If subtitles are burned into the disc picture, the HD video covers them.
 
-```
-PS2X_IOP_THREAD=1
-PS2X_VITA_IOP_CORE=3
-```
+## In the game
 
-## 4. Play
+- **Direct Commands** is off by default. Press Triangle on the title menu or use the question at New Game.
+- **Test Menu** is off by default. In Config, set **TEST MENU** to **ON** and select **CONFIRM**. Press L1 + R1 + Select to open it.
+- Saves are in `ux0:data/p3fes/memcards/`. A copy of every save also goes into the game's normal Vita save data, where save managers such as Apollo
+  find it. If you restore a save there, the game takes it over at the next start.
 
-Start the game from the Vita's home screen. The first start takes longer than later ones.
+## Updates and problems
 
-| In the game | |
-|---|---|
-| Direct party control | TRIANGLE on the title menu, or the question in New Game. Off by default. |
-| Test menu | Config, TEST MENU, ON, then CONFIRM. Open it with L1 + R1 + SELECT. Off by default. |
+- To update from 1.0.0, install the new VPK and open it. Don't delete the old bubble yourself: the first start takes the HD art and cutscenes out
+  of it and then removes it. Later versions install over the new one. Saves stay in both cases.
+- If the game asks for a disc, check that your file is a plain `.iso` in `ux0:data/p3fes/`.
+- If a Windows script stops, check `make-game/log.txt`, then try again.
+- For a bug report, copy `ux0:data/p3fes/runtime.log` before restarting the game. Say what you were doing and which disc version you used.
+- The installer writes `ux0:data/p3fes/runtime.cfg`. Set `PS2X_MEASURE=1` there if you need performance measurements.
 
-Your saves are in `ux0:data/p3fes/memcards/`. Keep a copy of that folder: this is still in testing.
+## Build on Linux
 
-## 5. Optional: HD art and cutscenes
-
-They are separate files that you make from your own disc. See [tools/hd](tools/hd/README.md).
-
-## Updating
-
-Install the new VPK over the old one. Your saves and the game's files stay.
-
-## Something went wrong?
-
-- **Error about `libshacccg.suprx`:** see the list at the top.
-- **Black screen or a stop at the start:** check that `ux0:data/p3fes/` holds `SLUS_216.21`, `DATA.CVM`, `BTL.CVM`, `BGM.CVM`, `SYSTEM.CNF` and `LIB31/`.
-- **Reporting a bug:** attach `ux0:data/p3fes/runtime.log`, and say what you were doing and which Vita and firmware you have. The log is written anew at
-  every start, so copy it first.
-
-## Building
-
-You need Linux (or WSL), [VitaSDK](https://vitasdk.org/) and the file `SLUS_216.21` from your own disc. The versions of VitaSDK, vitaShaRK and
-vitaGL that fit, with the patches for vitaGL, are listed in [release-vita.yml](.github/workflows/release-vita.yml). With those installed:
+With VitaSDK and the dependencies listed in `.github/workflows/release-vita.yml`, run the release script with the executable from your original USA disc.
 
 ```sh
-p3fes/scripts/release/build_vita_release.sh --elf /path/to/SLUS_216.21 --version v0.1.0
+p3fes/scripts/release/build_vita_release.sh --elf SLUS_216.21 --version v0.1.0
 ```
 
-The VPK is then in `dist/`. The first build takes a few hours. **Don't share it:** it holds the game's program, translated for the Vita.
+Keep your build output, ISO, and HD packs for personal use.
